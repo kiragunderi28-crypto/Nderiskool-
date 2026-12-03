@@ -501,7 +501,7 @@ export const BiometricSecurityModal: React.FC = () => {
                   <div>
                     <div className="font-semibold text-slate-800">Confirm Transfers with Biometrics</div>
                     <div className="text-[11px] text-slate-500">
-                      Require TouchID / FaceID approval before dispatching PayHero, KCB App, or M-Pesa payouts.
+                      Require TouchID / FaceID approval before dispatching KCB App or M-Pesa payouts.
                     </div>
                   </div>
                   <input

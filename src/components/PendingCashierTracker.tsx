@@ -140,43 +140,6 @@ const getIntegrationProgressMeta = (
       'Interbank Clearing Window',
       'Beneficiary Bank Settled',
     ];
-  } else if (tx.method === 'PAYHERO') {
-    if (tx.transferRail === 'bank') {
-      integrationFamily = 'BANK';
-      integrationLabel = 'PayHero · Bank 01 / PesaLink';
-      estimatedWindowLabel = '30s – 2m';
-      estimatedSeconds = 75;
-    } else {
-      integrationFamily = 'MPESA';
-      integrationLabel = `PayHero · M-Pesa ${tx.transferRail ? tx.transferRail.toUpperCase() : 'STK/B2C'}`;
-      estimatedWindowLabel = '15s – 45s';
-      estimatedSeconds = 35;
-    }
-    stepLabels = [
-      'PayHero Dispatched',
-      'Channel Settlement Pending',
-      'Webhook Confirmed',
-    ];
-  } else if (tx.method === 'VALTEX') {
-    integrationFamily = 'MPESA';
-    integrationLabel = 'Valtex M-Pesa Gateway';
-    estimatedWindowLabel = '15s – 60s';
-    estimatedSeconds = 45;
-    stepLabels = [
-      'Valtex Request Signed',
-      'Awaiting Valtex Callback',
-      'Callback Settled',
-    ];
-  } else if (tx.method === 'D_CASH') {
-    integrationFamily = 'MPESA';
-    integrationLabel = 'D Cash Payment Agent';
-    estimatedWindowLabel = '1m – 5m';
-    estimatedSeconds = 180;
-    stepLabels = [
-      'Agent Order Created',
-      'D Cash / Safaricom Dispatch',
-      'Receipt Confirmed',
-    ];
   } else if (tx.method === 'DERIV_P2P') {
     integrationFamily = 'MPESA';
     integrationLabel = 'Deriv DP2P Local M-Pesa';
@@ -234,9 +197,7 @@ const getIntegrationProgressMeta = (
   const hasGatewayDispatched = Boolean(
     tx.conversationId ||
       tx.gatewayStatus === 'AWAITING_MPESA_CALLBACK' ||
-      tx.gatewayStatus === 'AWAITING_KCB_CALLBACK' ||
-      tx.gatewayStatus === 'AWAITING_PAYHERO_CALLBACK' ||
-      tx.gatewayStatus === 'AWAITING_VALTEX_CALLBACK'
+      tx.gatewayStatus === 'AWAITING_KCB_CALLBACK'
   );
 
   const ratio = Math.max(0, elapsedSec / estimatedSeconds);
@@ -294,8 +255,6 @@ export const PendingCashierTracker: React.FC<PendingCashierTrackerProps> = ({
     mpesaGatewayStatus,
     syncMpesaBalance,
     verifyKcbTransferStatus,
-    verifyPayHeroTransactionStatus,
-    verifyValtexTransactionStatus,
     confirmMpesaTransaction,
     cancelPendingWithdrawal,
   } = useTrading();
@@ -420,14 +379,6 @@ export const PendingCashierTracker: React.FC<PendingCashierTrackerProps> = ({
         const res = await verifyKcbTransferStatus(ref);
         if (!res.ok) setLocalError(res.message);
         onStatusFeedback?.({ ok: res.ok, message: res.message, txType: tx.type });
-      } else if (tx.method === 'PAYHERO') {
-        const res = await verifyPayHeroTransactionStatus(ref);
-        if (!res.ok) setLocalError(res.message);
-        onStatusFeedback?.({ ok: res.ok, message: res.message, txType: tx.type });
-      } else if (tx.method === 'VALTEX') {
-        const res = await verifyValtexTransactionStatus(ref);
-        if (!res.ok) setLocalError(res.message);
-        onStatusFeedback?.({ ok: res.ok, message: res.message, txType: tx.type });
       } else if (tx.method === 'MPESA') {
         if (tx.type === 'WITHDRAWAL' && (tx.mpesaReceipt || tx.conversationId || tx.reference)) {
           await fetch('/api/mpesa/transaction-status', {
@@ -459,21 +410,13 @@ export const PendingCashierTracker: React.FC<PendingCashierTrackerProps> = ({
       const pending = activeTransactions.filter(
         (t) => t.status === 'PENDING' || t.status === 'PROCESSING'
       );
-      const hasMpesa = pending.some((t) => t.method === 'MPESA' || t.method === 'D_CASH');
+      const hasMpesa = pending.some((t) => t.method === 'MPESA' || t.method === 'DERIV_P2P');
       if (hasMpesa) {
         await syncMpesaBalance();
       }
       const kcbRefs = pending.filter((t) => t.method === 'KCB_BANK').slice(0, 2);
       for (const tx of kcbRefs) {
         await verifyKcbTransferStatus(tx.conversationId || tx.reference || tx.id);
-      }
-      const phRefs = pending.filter((t) => t.method === 'PAYHERO').slice(0, 2);
-      for (const tx of phRefs) {
-        await verifyPayHeroTransactionStatus(tx.conversationId || tx.reference || tx.id);
-      }
-      const vxRefs = pending.filter((t) => t.method === 'VALTEX').slice(0, 2);
-      for (const tx of vxRefs) {
-        await verifyValtexTransactionStatus(tx.conversationId || tx.reference || tx.id);
       }
     } catch {
       setLocalError('Failed to refresh live gateway statuses.');
@@ -561,7 +504,7 @@ export const PendingCashierTracker: React.FC<PendingCashierTrackerProps> = ({
             onClick={handleRefreshAll}
             disabled={isCheckingAll}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#2bbbad]/20 hover:bg-[#2bbbad]/30 border border-[#2bbbad]/45 text-[#2bbbad] font-mono text-[10px] font-bold transition-colors cursor-pointer disabled:opacity-60"
-            title="Poll Safaricom Daraja, KCB Buni, PayHero, and Valtex for live callback settlement"
+            title="Poll Safaricom Daraja and KCB Buni for live callback settlement"
           >
             <RefreshCw className={`w-3 h-3 ${isCheckingAll ? 'animate-spin' : ''}`} />
             <span>{isCheckingAll ? 'Syncing...' : 'Refresh'}</span>
@@ -595,10 +538,10 @@ export const PendingCashierTracker: React.FC<PendingCashierTrackerProps> = ({
           ) : (
             filteredTransactions.slice(0, 6).map((tx) => {
               const meta = getIntegrationProgressMeta(tx, nowMs, mpesaGatewayStatus.shortcode);
-              const isTransferAction = tx.kcbAction === 'TRANSFER' || tx.payheroAction === 'TRANSFER';
+              const isTransferAction = tx.kcbAction === 'TRANSFER';
               const isCompleted = tx.status === 'COMPLETED';
               const isRejected = tx.status === 'REJECTED';
-              const isEscrow = tx.method === 'DERIV_P2P' || tx.method === 'D_CASH';
+              const isEscrow = tx.method === 'DERIV_P2P' && !tx.conversationId;
               const kesEquivalent = usdToKes(tx.amount);
 
               const IntegrationIcon =
@@ -756,6 +699,24 @@ export const PendingCashierTracker: React.FC<PendingCashierTrackerProps> = ({
                     <p className="text-[11px] text-slate-600 leading-relaxed">
                       {meta.stageDetail}
                     </p>
+
+                    {tx.status === 'PENDING' &&
+                      Array.isArray(tx.waitingReasons) &&
+                      tx.waitingReasons.length > 0 && (
+                        <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 space-y-1">
+                          <div className="flex items-center gap-1.5 font-mono text-[10px] font-bold text-amber-900">
+                            <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
+                            <span>Why this transfer is waiting</span>
+                          </div>
+                          <ul className="space-y-0.5 font-mono text-[10px] leading-snug list-disc pl-4">
+                            {tx.waitingReasons.map((reason, idx) => (
+                              <li key={idx} className="break-words">
+                                {reason}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
                   </div>
 
                   {/* Interactive Actions */}

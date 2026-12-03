@@ -327,6 +327,31 @@ export class DerivWebSocketService {
       return this.createFallbackSession(cleanToken);
     }
 
+    if (cleanToken.startsWith('pat_')) {
+      const patRes = await fetch('/api/deriv/pat/authorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: cleanToken,
+          appId: nextAppId || this.appId,
+        }),
+      });
+      const patData = (await patRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        authorize?: any;
+        error?: string;
+      };
+      if (!patRes.ok || !patData.ok || !patData.authorize) {
+        this.isAuthorizedWithDeriv = false;
+        throw new Error(
+          patData.error ||
+            'Deriv Personal Access Token (pat_...) could not be authorized. Verify your registered App ID and token scopes.'
+        );
+      }
+      this.isAuthorizedWithDeriv = true;
+      return patData.authorize;
+    }
+
     // Try to ensure websocket is open
     const isReady = await this.ensureConnected(3000);
 
@@ -1099,7 +1124,7 @@ export class DerivWebSocketService {
         currency: params.currency || 'USD',
         amount: Number(params.amount.toFixed(2)),
         verification_code: params.verificationCode.trim(),
-        description: params.description || 'D Cash App Real Withdrawal',
+        description: params.description || 'Deriv Payment Agent M-Pesa Withdrawal',
       });
 
       setTimeout(() => {

@@ -33,39 +33,11 @@ interface BackendDiagnosticsHealth {
   b2bConfigured?: boolean;
   b2bCommandId?: string;
   darajaWarnings: string[];
-  dcashApiConfigured: boolean;
-  dcashBuiltinReady?: boolean;
-  dcashBridgeMode?: 'EXTERNAL_API' | 'BUILTIN_BRIDGE';
-  valtexExternalConfigured?: boolean;
-  valtexMode?: 'EXTERNAL_VALTEX_API' | 'VALTEX_WEBHOOK_BRIDGE';
-  valtexUrls?: {
-    checkoutUrl: string;
-    apiBaseUrl: string;
-    depositUrl: string;
-    withdrawUrl: string;
-    transferUrl: string;
-    callbackUrl: string;
-    confirmUrl: string;
-  };
-  payheroApiConfigured?: boolean;
-  payheroChannelConfigured?: boolean;
-  payheroMode?: 'PAYHERO_API_V2' | 'PAYHERO_WEBHOOK_BRIDGE';
-  payheroUrls?: {
-    checkoutUrl: string;
-    apiBaseUrl: string;
-    depositUrl: string;
-    withdrawUrl: string;
-    transferUrl: string;
-    callbackUrl: string;
-    confirmUrl: string;
-    walletUrl: string;
-  };
   kcbBuniConfigured?: boolean;
   kcbDarajaB2bReady?: boolean;
   kcbDarajaStkReady?: boolean;
-  kcbPayheroBank01Ready?: boolean;
   kcbIbankConnected?: boolean;
-  kcbMode?: 'KCB_BUNI_API' | 'DARAJA_B2B_522522' | 'PAYHERO_BANK_01' | 'KCB_WEBHOOK_BRIDGE';
+  kcbMode?: 'KCB_BUNI_API' | 'DARAJA_B2B_522522' | 'KCB_WEBHOOK_BRIDGE';
   kcbUrls?: {
     checkoutUrl: string;
     apiBaseUrl: string;
@@ -77,18 +49,6 @@ interface BackendDiagnosticsHealth {
     callbackUrl: string;
     confirmUrl: string;
   };
-  dcashUrlValid: boolean;
-  dcashUrlPresent: boolean;
-  dcashUrls?: {
-    checkoutUrl: string;
-    apiBaseUrl: string;
-    transferUrl: string;
-    builtInTransferUrl: string;
-    callbackUrl: string;
-    externalApiUrl: string | null;
-    paymentAgentUrl: string;
-  };
-  dcashWarnings: string[];
   verifiedP2pReceiversCount: number;
   callbackConfig?: {
     publicBaseUrl: string;
@@ -110,15 +70,6 @@ interface BackendDiagnosticsHealth {
     b2bTimeoutUrl?: string;
     c2bValidationUrl?: string;
     c2bConfirmationUrl?: string;
-    dcashTransferUrl?: string;
-    dcashCallbackUrl: string;
-    dcashCheckoutUrl?: string;
-    valtexCallbackUrl?: string;
-    valtexTransferUrl?: string;
-    payheroCallbackUrl?: string;
-    payheroDepositUrl?: string;
-    payheroWithdrawUrl?: string;
-    payheroTransferUrl?: string;
     kcbIpnUrl?: string;
     kcbCallbackUrl?: string;
     kcbDepositUrl?: string;
@@ -221,18 +172,7 @@ export const CashierDiagnosticLogs: React.FC = () => {
             loginId: realAccount.loginId,
           }),
         }),
-        fetch('/api/dcash/transfer', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            direction: 'WITHDRAWAL',
-            phone: '254728424076',
-            usdAmount: 10,
-            kesAmount: 1295,
-            loginId: realAccount.loginId,
-            dcashTag: activeP2pReceiverPhone || '0728424076',
-          }),
-        }),
+        fetch('/api/kcb/verify-oauth', { method: 'POST' }),
       ]);
       await fetchBackendDiagnostics();
     } finally {
@@ -240,7 +180,7 @@ export const CashierDiagnosticLogs: React.FC = () => {
     }
   };
 
-  const handleLoopbackWebhookTest = async (target: 'B2C' | 'B2B' | 'DCASH' | 'VALTEX' | 'KCB') => {
+  const handleLoopbackWebhookTest = async (target: 'B2C' | 'B2B' | 'KCB') => {
     setIsSendingWebhookTest(true);
     const pingRef = `PING-LOOPBACK-${Date.now()}`;
     try {
@@ -286,37 +226,11 @@ export const CashierDiagnosticLogs: React.FC = () => {
             },
           }),
         });
-      } else if (target === 'VALTEX') {
-        await fetch('/api/valtex/callback', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            reference: pingRef,
-            status: 'PING_ACK',
-            message: 'VALTEX LOOPBACK ROUTE CHECK (unmatched diagnostic ping — no balance changed)',
-            targetPhone: activeP2pReceiverPhone || '0728424076',
-          }),
-        });
-      } else if (target === 'KCB') {
-        await fetch('/api/kcb/callback', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            externalReference: pingRef,
-            status: 'PING_ACK',
-            message: 'KCB IPN LOOPBACK ROUTE CHECK (unmatched diagnostic ping — no balance changed)',
-          }),
-        });
       } else {
-        await fetch('/api/dcash/callback', {
+        await fetch('/api/kcb/ipn/test-verify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            reference: pingRef,
-            status: 'PING_ACK',
-            message: 'LOOPBACK ROUTE CHECK (unmatched diagnostic ping — no balance changed)',
-            targetPhone: activeP2pReceiverPhone || '0728424076',
-          }),
+          body: JSON.stringify({}),
         });
       }
       await fetchBackendDiagnostics();
@@ -561,24 +475,6 @@ export const CashierDiagnosticLogs: React.FC = () => {
             TX STATUS
           </span>
         );
-      case 'DCASH_CALLBACK':
-        return (
-          <span className="px-1.5 py-0.5 rounded bg-[#0b1930] text-[#2bbbad] font-bold text-[10px]">
-            D CASH WEBHOOK
-          </span>
-        );
-      case 'VALTEX_CALLBACK':
-        return (
-          <span className="px-1.5 py-0.5 rounded bg-[#0b1930] text-emerald-300 font-bold text-[10px]">
-            VALTEX WEBHOOK
-          </span>
-        );
-      case 'PAYHERO_CALLBACK':
-        return (
-          <span className="px-1.5 py-0.5 rounded bg-indigo-950 text-emerald-300 font-bold text-[10px]">
-            PAYHERO WEBHOOK
-          </span>
-        );
       case 'KCB_CALLBACK':
         return (
           <span className="px-1.5 py-0.5 rounded bg-[#004d25] text-[#84bd00] font-bold text-[10px]">
@@ -793,41 +689,6 @@ export const CashierDiagnosticLogs: React.FC = () => {
       url: health?.callbackUrls?.stkCallbackUrl || '/api/mpesa/callback',
     },
     {
-      key: 'dcashCheckout',
-      label: 'D Cash App Direct URL',
-      url: health?.callbackUrls?.dcashCheckoutUrl || '/?cashier=dcash',
-    },
-    {
-      key: 'dcashTransfer',
-      label: 'D Cash App Transfer URL',
-      url: health?.callbackUrls?.dcashTransferUrl || '/api/dcash/v1/transfers',
-    },
-    {
-      key: 'dcashCallback',
-      label: 'D Cash App Callback URL',
-      url: health?.callbackUrls?.dcashCallbackUrl || '/api/dcash/callback',
-    },
-    {
-      key: 'valtexTransfer',
-      label: 'Valtex Transfer API URL',
-      url: health?.callbackUrls?.valtexTransferUrl || health?.valtexUrls?.transferUrl || '/api/valtex/v1/transfers',
-    },
-    {
-      key: 'valtexCallback',
-      label: 'Valtex Payment Callback URL',
-      url: health?.callbackUrls?.valtexCallbackUrl || health?.valtexUrls?.callbackUrl || '/api/valtex/callback',
-    },
-    {
-      key: 'payheroTransfer',
-      label: 'PayHero Money Transfer URL',
-      url: health?.callbackUrls?.payheroTransferUrl || health?.payheroUrls?.transferUrl || '/api/payhero/transfer',
-    },
-    {
-      key: 'payheroCallback',
-      label: 'PayHero Payment Callback URL',
-      url: health?.callbackUrls?.payheroCallbackUrl || health?.payheroUrls?.callbackUrl || '/api/payhero/callback',
-    },
-    {
       key: 'kcbDeposit',
       label: 'KCB iBank Deposit URL',
       url: health?.callbackUrls?.kcbDepositUrl || health?.kcbUrls?.depositUrl || '/api/kcb/deposit',
@@ -877,7 +738,7 @@ export const CashierDiagnosticLogs: React.FC = () => {
               </span>
             </div>
             <p className="text-[11px] text-slate-500">
-              Monitors real-time P2P, D Cash, M-Pesa B2C responses &amp; raw incoming webhook JSON callbacks
+              Monitors real-time P2P, KCB iBank, M-Pesa B2C/B2B responses &amp; raw incoming webhook JSON callbacks
             </p>
           </div>
         </div>
@@ -989,40 +850,38 @@ export const CashierDiagnosticLogs: React.FC = () => {
           </p>
         </div>
 
-        {/* Card 3: D Cash Bridge */}
+        {/* Card 3: KCB Buni / iBank Bridge */}
         <div
           className={`p-3 rounded-xl border space-y-1.5 ${
-            health?.dcashApiConfigured || health?.dcashBuiltinReady
-              ? health?.dcashWarnings?.length
-                ? 'bg-teal-50/80 border-teal-300'
-                : 'bg-emerald-50/70 border-emerald-200'
+            health?.kcbIbankConnected || health?.kcbBuniConfigured
+              ? 'bg-emerald-50/70 border-emerald-200'
               : 'bg-slate-50 border-slate-200'
           }`}
         >
           <div className="flex items-center justify-between">
-            <span className="font-bold text-slate-900">3. D Cash App Bridge</span>
+            <span className="font-bold text-slate-900">3. KCB Buni &amp; iBank</span>
             <span
               className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
-                health?.dcashApiConfigured
+                health?.kcbBuniConfigured
+                  ? 'bg-[#004d25] text-[#84bd00]'
+                  : health?.kcbIbankConnected
                   ? 'bg-emerald-600 text-white'
-                  : health?.dcashBuiltinReady
-                  ? 'bg-teal-600 text-white'
                   : 'bg-slate-200 text-slate-700'
               }`}
             >
-              {health?.dcashApiConfigured
-                ? 'API READY'
-                : health?.dcashBuiltinReady
-                ? 'URL ACTIVE'
-                : 'LOCAL QUEUE'}
+              {health?.kcbBuniConfigured
+                ? 'BUNI API READY'
+                : health?.kcbIbankConnected
+                ? 'DARAJA CONNECTED'
+                : 'IPN BRIDGE'}
             </span>
           </div>
           <p className="text-[10px] text-slate-700 font-sans leading-snug">
-            {health?.dcashApiConfigured
-              ? 'External D Cash API & built-in D Cash URLs active.'
-              : health?.dcashWarnings?.length
-              ? health.dcashWarnings[0]
-              : `Built-in D Cash Checkout & Transfer URL active (${health?.dcashUrls?.transferUrl || '/api/dcash/v1/transfers'}).`}
+            {health?.kcbBuniConfigured
+              ? `KCB Buni API & IPN webhooks active (${health?.kcbUrls?.ipnUrl || '/api/kcb/ipn'}).`
+              : health?.kcbDarajaB2bReady
+              ? 'Daraja B2B Paybill 522522 & KCB IPN callbacks active.'
+              : `KCB iBank IPN Bridge active (${health?.kcbUrls?.transferUrl || '/api/kcb/transfer'}).`}
           </p>
         </div>
       </div>
@@ -1078,7 +937,7 @@ export const CashierDiagnosticLogs: React.FC = () => {
               <Webhook className="w-4 h-4 text-[#0b1930]" />
               <div>
                 <h4 className="font-bold text-slate-900 text-xs">
-                  Incoming M-Pesa B2C &amp; D Cash Webhook Callbacks ({webhookCallbacks.length})
+                  Incoming M-Pesa B2C/B2B &amp; KCB Webhook Callbacks ({webhookCallbacks.length})
                 </h4>
                 <p className="text-[10px] text-slate-500">
                   Live raw JSON payloads captured directly as POST requests arrive at backend callback endpoints
@@ -1106,26 +965,6 @@ export const CashierDiagnosticLogs: React.FC = () => {
               >
                 <Send className="w-3 h-3 text-indigo-600" />
                 <span>Ping B2B Route</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleLoopbackWebhookTest('DCASH')}
-                disabled={isSendingWebhookTest}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 font-bold cursor-pointer disabled:opacity-50"
-                title="Sends a safe unmatched PING payload to /api/dcash/callback to verify Express callback ingestion"
-              >
-                <Send className="w-3 h-3 text-teal-600" />
-                <span>Ping D Cash Route</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleLoopbackWebhookTest('VALTEX')}
-                disabled={isSendingWebhookTest}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 font-bold cursor-pointer disabled:opacity-50"
-                title="Sends a safe unmatched PING payload to /api/valtex/callback to verify Express callback ingestion"
-              >
-                <Send className="w-3 h-3 text-[#2bbbad]" />
-                <span>Ping Valtex Route</span>
               </button>
               <button
                 type="button"
@@ -1273,9 +1112,6 @@ export const CashierDiagnosticLogs: React.FC = () => {
                   { id: 'MPESA_B2B_RESULT', label: 'B2B Result' },
                   { id: 'MPESA_B2B_TIMEOUT', label: 'B2B Timeout' },
                   { id: 'MPESA_STK_CALLBACK', label: 'M-Pesa STK' },
-                  { id: 'DCASH_CALLBACK', label: 'D Cash' },
-                  { id: 'VALTEX_CALLBACK', label: 'Valtex' },
-                  { id: 'PAYHERO_CALLBACK', label: 'PayHero' },
                   { id: 'KCB_CALLBACK', label: 'KCB App' },
                 ] as const
               ).map((tab) => (
@@ -1298,11 +1134,11 @@ export const CashierDiagnosticLogs: React.FC = () => {
           {filteredWebhooks.length === 0 ? (
             <div className="p-6 text-center space-y-2">
               <p className="text-xs text-slate-600">
-                No incoming M-Pesa B2C or D Cash webhook POST callbacks have reached the backend server yet.
+                No incoming M-Pesa Daraja or KCB IPN webhook POST callbacks have reached the backend server yet.
               </p>
               <p className="text-[11px] text-slate-500">
-                When Safaricom Daraja or D Cash posts to <span className="font-mono">/api/mpesa/b2c-result</span> or{' '}
-                <span className="font-mono">/api/dcash/callback</span>, the raw JSON body will appear here automatically.
+                When Safaricom Daraja or KCB posts to <span className="font-mono">/api/mpesa/b2c-result</span> or{' '}
+                <span className="font-mono">/api/kcb/callback</span>, the raw JSON body will appear here automatically.
               </p>
             </div>
           ) : (
@@ -1413,9 +1249,6 @@ export const CashierDiagnosticLogs: React.FC = () => {
                 [
                   { id: 'ALL', label: `All (${mergedLogs.length})` },
                   { id: 'P2P', label: 'P2P' },
-                  { id: 'D_CASH', label: 'D Cash' },
-                  { id: 'VALTEX', label: 'Valtex' },
-                  { id: 'PAYHERO', label: 'PayHero' },
                   { id: 'KCB_BANK', label: 'KCB App' },
                   { id: 'MPESA_B2C', label: 'M-Pesa B2C' },
                   { id: 'MPESA_B2B', label: 'M-Pesa B2B' },

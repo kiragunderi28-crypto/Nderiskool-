@@ -4,6 +4,7 @@ import {
   AutoTradeRule,
   BotLog,
   BotStrategy,
+  B2BCommandId,
   Candle,
   CashierDiagnosticLog,
   CashierMethod,
@@ -17,6 +18,7 @@ import {
   Tick,
   TradeRecord,
   TradeSignal,
+  TxLifecycleEvent,
   VerifiedP2pReceiver,
 } from '../types/trading';
 import { INITIAL_MARKETS } from '../data/markets';
@@ -52,9 +54,11 @@ interface TradingContextType {
   account: DerivAccount;
   realAccount: DerivAccount;
   updateRealAccountId: (loginId: string) => void;
+  selectRealAccountLoginId: (loginId: string) => Promise<{ ok: boolean; message: string }>;
   connectDerivToken: (
     token: string,
-    customAppId?: string
+    customAppId?: string,
+    oauthTokensByLoginId?: Record<string, string>
   ) => Promise<{
     success: boolean;
     message?: string;
@@ -72,6 +76,21 @@ interface TradingContextType {
     liveExecuted: boolean;
     message: string;
     tx?: CashierTransaction;
+  }>;
+  withdrawViaDerivPaymentAgent: (params: {
+    paymentagentLoginid: string;
+    paymentagentName: string;
+    amount: number;
+    currency?: string;
+    verificationCode: string;
+    recipientPhone?: string;
+    description?: string;
+  }) => Promise<{
+    success: boolean;
+    liveExecuted: boolean;
+    message: string;
+    tx?: CashierTransaction;
+    cashierUrl?: string;
   }>;
   disconnectDerivToken: () => void;
   resetDemoBalance: () => void;
@@ -263,82 +282,18 @@ interface TradingContextType {
     pendingConfirmation?: boolean;
     liveOrderCreated?: boolean;
   }>;
-  createDCashTransaction: (params: {
-    direction: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER';
-    usdAmount: number;
-    kesAmount: number;
-    phone: string;
-    dcashTag?: string;
-    agentLoginId: string;
-    agentName: string;
-    verificationCode?: string;
-    targetAccount?: 'CURRENT' | 'REAL';
-    fundingSource?: 'STANDALONE_GATEWAY' | 'DERIV_REAL';
-  }) => Promise<{
-    success: boolean;
-    message: string;
-    tx?: CashierTransaction;
-    cashierUrl?: string;
-    pendingConfirmation?: boolean;
-    liveExecuted?: boolean;
-  }>;
-  createValtexTransaction: (params: {
-    direction: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER';
-    usdAmount: number;
-    kesAmount: number;
-    phone: string;
-    valtexAccountId?: string;
-    targetAccount?: 'CURRENT' | 'REAL';
-    fundingSource?: 'STANDALONE_GATEWAY' | 'DERIV_REAL';
-  }) => Promise<{
-    success: boolean;
-    message: string;
-    tx?: CashierTransaction;
-    pendingConfirmation?: boolean;
-    confirmed?: boolean;
-    callbackUrl?: string;
-  }>;
-  verifyValtexTransactionStatus: (referenceOrId: string) => Promise<{
-    ok: boolean;
-    status?: string;
-    message: string;
-  }>;
-  createPayHeroTransaction: (params: {
-    action: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER';
-    usdAmount: number;
-    kesAmount: number;
-    phone?: string;
-    transferRail?: 'mobile' | 'paybill' | 'till' | 'bank';
-    accountNumber?: string;
-    accountName?: string;
-    accountReference?: string;
-    bankCode?: string;
-    networkCode?: string;
-    targetAccount?: 'CURRENT' | 'REAL';
-    fundingSource?: 'STANDALONE_GATEWAY' | 'DERIV_REAL';
-  }) => Promise<{
-    success: boolean;
-    message: string;
-    tx?: CashierTransaction;
-    pendingConfirmation?: boolean;
-    confirmed?: boolean;
-    callbackUrl?: string;
-  }>;
-  verifyPayHeroTransactionStatus: (referenceOrId: string) => Promise<{
-    ok: boolean;
-    status?: string;
-    message: string;
-  }>;
   createKcbDirectTransfer: (params: {
     action?: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER';
     kcbRail: 'kcb_account' | 'paybill_522522' | 'kcb_vooma' | 'pesalink';
     usdAmount: number;
     kesAmount: number;
+    targetPreset?: 'DEBIT_ACCOUNT' | 'IBANK_ACCOUNT' | 'CUSTOM';
+    sourceAccountNumber?: string;
     accountNumber?: string;
     accountName?: string;
     phone?: string;
     narration?: string;
-    dispatchVia?: 'auto' | 'buni' | 'daraja_b2b' | 'daraja_stk' | 'payhero_bank' | 'bridge';
+    dispatchVia?: 'auto' | 'buni' | 'daraja_b2b' | 'daraja_stk' | 'bridge';
     fundingSource?: 'STANDALONE_GATEWAY' | 'DERIV_REAL';
     targetAccount?: 'CURRENT' | 'REAL';
   }) => Promise<{
@@ -353,6 +308,21 @@ interface TradingContextType {
     ok: boolean;
     status?: string;
     message: string;
+  }>;
+  createDarajaB2bTransfer: (params: {
+    partyB: string;
+    commandId: B2BCommandId;
+    accountReference: string;
+    usdAmount: number;
+    kesAmount: number;
+    requesterPhone?: string;
+    merchantName?: string;
+    standalone: boolean;
+  }) => Promise<{
+    success: boolean;
+    message: string;
+    conversationId?: string;
+    tx?: CashierTransaction;
   }>;
   p2pAutoRefreshEnabled: boolean;
   setP2pAutoRefreshEnabled: (enabled: boolean) => void;
@@ -373,26 +343,22 @@ interface TradingContextType {
   isCashierOpen: boolean;
   setIsCashierOpen: (open: boolean) => void;
   cashierTab:
+    | 'deriv_mpesa'
     | 'deposit'
     | 'deriv_transfer'
     | 'withdrawal'
     | 'dp2p'
-    | 'dcash'
-    | 'valtex'
-    | 'payhero'
     | 'kcb'
     | 'history'
     | 'diagnostics'
     | 'deriv_portal';
   setCashierTab: (
     tab:
+      | 'deriv_mpesa'
       | 'deposit'
       | 'deriv_transfer'
       | 'withdrawal'
       | 'dp2p'
-      | 'dcash'
-      | 'valtex'
-      | 'payhero'
       | 'kcb'
       | 'history'
       | 'diagnostics'
@@ -400,21 +366,23 @@ interface TradingContextType {
   ) => void;
   openCashier: (
     tab?:
+      | 'deriv_mpesa'
       | 'deposit'
       | 'deriv_transfer'
       | 'withdrawal'
       | 'dp2p'
-      | 'dcash'
-      | 'valtex'
-      | 'payhero'
       | 'kcb'
       | 'history'
       | 'diagnostics'
       | 'deriv_portal'
   ) => void;
+  isKcbDebitDrawerOpen: boolean;
+  setIsKcbDebitDrawerOpen: (open: boolean) => void;
+  openKcbDebitDrawer: () => void;
 
   // Live status
   isWsConnected: boolean;
+  mpesaSseConnected: boolean;
   lastTick: Tick | null;
 }
 
@@ -884,14 +852,13 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return Boolean(
         cashier &&
           [
+            'deriv_mpesa',
+            'deriv_mpesa_cashier',
             'deposit',
             'mpesa_deposit',
             'deriv_transfer',
             'withdrawal',
             'dp2p',
-            'dcash',
-            'valtex',
-            'payhero',
             'kcb',
             'transfer',
             'money_transfer',
@@ -904,14 +871,17 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return false;
     }
   });
+  const [isKcbDebitDrawerOpen, setIsKcbDebitDrawerOpen] = useState<boolean>(false);
+  const [mpesaSseConnected, setMpesaSseConnected] = useState<boolean>(false);
+  const openKcbDebitDrawer = useCallback(() => {
+    setIsKcbDebitDrawerOpen(true);
+  }, []);
   const [cashierTab, setCashierTab] = useState<
+    | 'deriv_mpesa'
     | 'deposit'
     | 'deriv_transfer'
     | 'withdrawal'
     | 'dp2p'
-    | 'dcash'
-    | 'valtex'
-    | 'payhero'
     | 'kcb'
     | 'history'
     | 'diagnostics'
@@ -919,18 +889,17 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   >(() => {
     try {
       const cashier = new URLSearchParams(window.location.search).get('cashier')?.toLowerCase();
+      if (cashier === 'deriv_mpesa_cashier') return 'deriv_mpesa';
       if (cashier === 'mpesa_deposit') return 'deposit';
-      if (cashier === 'transfer' || cashier === 'money_transfer') return 'payhero';
+      if (cashier === 'transfer' || cashier === 'money_transfer') return 'kcb';
       if (
         cashier &&
         [
+          'deriv_mpesa',
           'deposit',
           'deriv_transfer',
           'withdrawal',
           'dp2p',
-          'dcash',
-          'valtex',
-          'payhero',
           'kcb',
           'history',
           'diagnostics',
@@ -938,25 +907,30 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         ].includes(cashier)
       ) {
         return cashier as
+          | 'deriv_mpesa'
           | 'deposit'
           | 'deriv_transfer'
           | 'withdrawal'
           | 'dp2p'
-          | 'dcash'
-          | 'valtex'
-          | 'payhero'
           | 'kcb'
           | 'history'
           | 'diagnostics'
           | 'deriv_portal';
       }
     } catch {}
-    return 'deposit';
+    return 'deriv_mpesa';
   });
   const [cashierTransactions, setCashierTransactions] = useState<CashierTransaction[]>(() => {
     try {
       const saved = localStorage.getItem('nderiskool_cashier_txs');
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed.filter(
+            (t) => t?.method !== 'D_CASH' && t?.method !== 'VALTEX' && t?.method !== 'PAYHERO'
+          );
+        }
+      }
     } catch {}
     return [
       {
@@ -1016,23 +990,37 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const openCashier = useCallback(
     (
       tab:
+        | 'deriv_mpesa'
         | 'deposit'
         | 'deriv_transfer'
         | 'withdrawal'
         | 'dp2p'
-        | 'dcash'
-        | 'valtex'
-        | 'payhero'
         | 'kcb'
         | 'history'
         | 'diagnostics'
-        | 'deriv_portal' = 'deposit'
+        | 'deriv_portal' = 'deriv_mpesa'
     ) => {
       setCashierTab(tab);
       setIsCashierOpen(true);
       refreshMpesaGatewayStatus();
     },
     [refreshMpesaGatewayStatus]
+  );
+
+  const mergeLifecycleEvents = useCallback(
+    (existing?: TxLifecycleEvent[], incoming?: TxLifecycleEvent[]): TxLifecycleEvent[] => {
+      const merged: TxLifecycleEvent[] = [];
+      const seen = new Set<string>();
+      for (const item of [...(existing || []), ...(incoming || [])]) {
+        if (!item || !item.stage || !item.label) continue;
+        const key = `${item.stage}|${item.label}|${item.detail || ''}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(item);
+      }
+      return merged.sort((a, b) => a.timestamp - b.timestamp);
+    },
+    []
   );
 
   const applyDarajaTxSettlement = useCallback(
@@ -1051,6 +1039,8 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         safaricomConfirmationText?: string;
         receiverPublicName?: string;
         completedAtText?: string;
+        waitingReasons?: string[];
+        lifecycleEvents?: TxLifecycleEvent[];
       },
       kind: 'DEPOSIT' | 'WITHDRAWAL',
       amountUsd: number,
@@ -1068,13 +1058,11 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       settledP2pTxIdsRef.current.add(localTxId);
 
       const existingLocalTx = cashierTransactionsRef.current.find((t) => t.id === localTxId);
-      const isValtex = existingLocalTx?.method === 'VALTEX' || String(txRecord.type || '').startsWith('VALTEX_');
-      const isPayHero = existingLocalTx?.method === 'PAYHERO' || String(txRecord.type || '').startsWith('PAYHERO_');
       const isKcb = existingLocalTx?.method === 'KCB_BANK' || String(txRecord.type || '').startsWith('KCB_');
       const isStandalone = Boolean(
         existingLocalTx?.standaloneTransfer || existingLocalTx?.fundingSource === 'STANDALONE_GATEWAY'
       );
-      const providerLabel = isKcb ? 'KCB IBANK' : isPayHero ? 'PAYHERO' : isValtex ? 'VALTEX' : 'SAFARICOM M-PESA';
+      const providerLabel = isKcb ? 'KCB IBANK' : 'SAFARICOM M-PESA';
       const deferredBalanceDeduction =
         existingLocalTx?.gatewayStatus === 'DERIV_CASHIER_REQUIRED' ||
         existingLocalTx?.gatewayStatus === 'GATEWAY_UNCONFIGURED';
@@ -1086,11 +1074,20 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           txRecord.resultDesc ||
           (isKcb
             ? `KCB iBank Confirmed (${receipt}).`
-            : isPayHero
-            ? `PayHero Confirmed (${receipt}).`
-            : isValtex
-            ? `Valtex Confirmed (${receipt}).`
             : `${receipt} Confirmed by Safaricom M-Pesa.`);
+        const completionFallback: TxLifecycleEvent = {
+          id: `ev-completed-${Date.now()}`,
+          stage: 'COMPLETED',
+          label:
+            isKcb && kind === 'DEPOSIT'
+              ? 'KCB-to-Deriv Transfer Completed'
+              : isKcb
+              ? 'KCB Settlement Completed'
+              : 'Transaction Completed',
+          detail: liveText,
+          source: txRecord.verificationSource || (isKcb ? 'KCB_CALLBACK' : 'SAFARICOM_CALLBACK'),
+          timestamp: Date.now(),
+        };
         setCashierTransactions((prev) =>
           prev.map((item) =>
             item.id === localTxId
@@ -1101,18 +1098,19 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
                   mpesaReceipt: receipt,
                   callbackVerified: true,
                   verificationSource: txRecord.verificationSource || item.verificationSource,
-                  gatewayStatus: isKcb
-                    ? 'KCB_CONFIRMED'
-                    : isPayHero
-                    ? 'PAYHERO_CONFIRMED'
-                    : isValtex
-                    ? 'VALTEX_CONFIRMED'
-                    : 'DARAJA_CONFIRMED',
+                  gatewayStatus: isKcb ? 'KCB_CONFIRMED' : 'DARAJA_CONFIRMED',
                   gatewayEnvironment: txRecord.environment || item.gatewayEnvironment,
                   safaricomConfirmationText: txRecord.safaricomConfirmationText,
                   receiverPublicName: txRecord.receiverPublicName,
                   completedAtText: txRecord.completedAtText,
                   note: liveText,
+                  waitingReasons: [],
+                  lifecycleEvents: mergeLifecycleEvents(
+                    item.lifecycleEvents,
+                    txRecord.lifecycleEvents?.some((ev) => ev.stage === 'COMPLETED')
+                      ? txRecord.lifecycleEvents
+                      : [...(txRecord.lifecycleEvents || []), completionFallback]
+                  ),
                 }
               : item
           )
@@ -1153,16 +1151,25 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             ? existingLocalTx?.kcbAction === 'WITHDRAWAL'
               ? 'WITHDRAWAL'
               : 'TRANSFER'
-            : isStandalone || existingLocalTx?.payheroAction === 'TRANSFER'
+            : isStandalone
             ? 'TRANSFER'
             : 'WITHDRAWAL';
           setActiveToast(
-            `${isKcb ? 'KCB IBANK' : isPayHero ? 'PAYHERO' : isValtex ? 'VALTEX' : 'SAFARICOM'} ${outboundVerb} CONFIRMED: $${amountUsd.toFixed(2)} USD · ${liveText}`
+            `${isKcb ? 'KCB IBANK' : 'SAFARICOM'} ${outboundVerb} CONFIRMED: $${amountUsd.toFixed(2)} USD · ${liveText}`
           );
         }
         return true;
       }
 
+      const rejectionReason = txRecord.resultDesc || `Rejected by ${isKcb ? 'KCB Bank' : 'Safaricom M-Pesa'}`;
+      const rejectionFallback: TxLifecycleEvent = {
+        id: `ev-rejected-${Date.now()}`,
+        stage: 'REJECTED',
+        label: isKcb ? 'KCB Transfer Rejected' : 'Transfer Rejected',
+        detail: rejectionReason,
+        source: txRecord.verificationSource || (isKcb ? 'KCB_CALLBACK' : 'SAFARICOM_CALLBACK'),
+        timestamp: Date.now(),
+      };
       setCashierTransactions((prev) =>
         prev.map((item) =>
           item.id === localTxId
@@ -1171,9 +1178,14 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 status: 'REJECTED',
                 callbackVerified: txRecord.callbackVerified,
                 verificationSource: txRecord.verificationSource || item.verificationSource,
-                note:
-                  txRecord.resultDesc ||
-                  `Rejected by ${isKcb ? 'KCB Bank' : isPayHero ? 'PayHero' : isValtex ? 'Valtex' : 'Safaricom M-Pesa'}`,
+                note: rejectionReason,
+                waitingReasons: [],
+                lifecycleEvents: mergeLifecycleEvents(
+                  item.lifecycleEvents,
+                  txRecord.lifecycleEvents?.some((ev) => ev.stage === 'REJECTED')
+                    ? txRecord.lifecycleEvents
+                    : [...(txRecord.lifecycleEvents || []), rejectionFallback]
+                ),
               }
             : item
         )
@@ -1192,33 +1204,79 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       soundManager.playLossSound();
       setActiveToast(
-        `${isKcb ? 'KCB App' : isPayHero ? 'PayHero' : isValtex ? 'Valtex' : 'M-Pesa'} transaction rejected: ${
+        `${isKcb ? 'KCB App' : 'M-Pesa'} transaction rejected: ${
           txRecord.resultDesc || 'Try again'
         }`
       );
       return true;
     },
-    []
+    [mergeLifecycleEvents]
   );
 
-  // Instant Server-Sent Events (SSE) listener for zero-latency Safaricom / Valtex / PayHero / KCB callback confirmation
+  const syncPendingTxProgress = useCallback(
+    (
+      localTxId: string,
+      txRecord: {
+        resultDesc?: string;
+        waitingReasons?: string[];
+        lifecycleEvents?: TxLifecycleEvent[];
+      }
+    ) => {
+      if (!txRecord.lifecycleEvents?.length && !txRecord.resultDesc && !txRecord.waitingReasons?.length) return;
+      setCashierTransactions((prev) =>
+        prev.map((item) => {
+          if (item.id !== localTxId || item.status !== 'PENDING') return item;
+          const nextEvents = mergeLifecycleEvents(item.lifecycleEvents, txRecord.lifecycleEvents);
+          const nextNote = txRecord.resultDesc ? String(txRecord.resultDesc) : item.note;
+          const nextReasons =
+            Array.isArray(txRecord.waitingReasons) && txRecord.waitingReasons.length > 0
+              ? txRecord.waitingReasons
+              : item.waitingReasons;
+          const reasonsChanged =
+            JSON.stringify(nextReasons || []) !== JSON.stringify(item.waitingReasons || []);
+          if (
+            nextEvents.length === (item.lifecycleEvents?.length || 0) &&
+            nextNote === item.note &&
+            !reasonsChanged
+          ) {
+            return item;
+          }
+          return {
+            ...item,
+            note: nextNote,
+            waitingReasons: nextReasons,
+            lifecycleEvents: nextEvents,
+          };
+        })
+      );
+    },
+    [mergeLifecycleEvents]
+  );
+
+  // Instant Server-Sent Events (SSE) listener for zero-latency Safaricom / KCB callback confirmation
   const hasPendingMpesaTx = cashierTransactions.some(
     (t) =>
       t.status === 'PENDING' &&
       (t.method === 'MPESA' ||
         t.method === 'DERIV_P2P' ||
-        t.method === 'D_CASH' ||
-        t.method === 'VALTEX' ||
-        t.method === 'PAYHERO' ||
         t.method === 'KCB_BANK') &&
       Boolean(t.conversationId || t.reference)
   );
 
   useEffect(() => {
-    if (!isCashierOpen && !hasPendingMpesaTx) return;
+    if (!isCashierOpen && !isKcbDebitDrawerOpen && !hasPendingMpesaTx) {
+      setMpesaSseConnected(false);
+      return;
+    }
     if (typeof EventSource === 'undefined') return;
 
     const es = new EventSource('/api/mpesa/events');
+    const onConnected = () => setMpesaSseConnected(true);
+    const onError = () => {
+      if (es.readyState === EventSource.CLOSED) {
+        setMpesaSseConnected(false);
+      }
+    };
     const onTxUpdate = (event: MessageEvent) => {
       try {
         const parsed = JSON.parse(event.data) as {
@@ -1234,17 +1292,29 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             safaricomConfirmationText?: string;
             receiverPublicName?: string;
             completedAtText?: string;
+            waitingReasons?: string[];
+            lifecycleEvents?: TxLifecycleEvent[];
           };
         };
         const txRecord = parsed?.transaction;
         if (!txRecord?.id) return;
-        if (txRecord.status !== 'COMPLETED' && txRecord.status !== 'REJECTED') return;
 
         const matches = cashierTransactionsRef.current.filter(
           (t) =>
             t.status === 'PENDING' &&
             (t.conversationId === txRecord.id || t.reference === txRecord.id)
         );
+        if (matches.length === 0) return;
+
+        if (txRecord.status === 'PENDING') {
+          for (const match of matches) {
+            syncPendingTxProgress(match.id, txRecord);
+          }
+          return;
+        }
+
+        if (txRecord.status !== 'COMPLETED' && txRecord.status !== 'REJECTED') return;
+
         for (const match of matches) {
           const creditReal = match.accountMode === 'REAL';
           applyDarajaTxSettlement(
@@ -1261,12 +1331,17 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     };
 
+    es.onopen = onConnected;
+    es.onerror = onError;
+    es.addEventListener('connected', onConnected as EventListener);
     es.addEventListener('mpesa_tx_update', onTxUpdate as EventListener);
     return () => {
+      setMpesaSseConnected(false);
+      es.removeEventListener('connected', onConnected as EventListener);
       es.removeEventListener('mpesa_tx_update', onTxUpdate as EventListener);
       es.close();
     };
-  }, [isCashierOpen, hasPendingMpesaTx, applyDarajaTxSettlement]);
+  }, [isCashierOpen, isKcbDebitDrawerOpen, hasPendingMpesaTx, applyDarajaTxSettlement, syncPendingTxProgress]);
 
   const pollDarajaTx = useCallback(
     (localTxId: string, remoteId: string, kind: 'DEPOSIT' | 'WITHDRAWAL', amountUsd: number, creditReal: boolean) => {
@@ -1286,17 +1361,21 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (cancelled || settledP2pTxIdsRef.current.has(localTxId)) return;
         attempts += 1;
         try {
-          const shouldProbe = kind === 'WITHDRAWAL' && attempts >= 6 && attempts % 6 === 0;
+          const shouldProbe = attempts >= 6 && attempts % 6 === 0;
           const res = await fetch(
             `/api/mpesa/tx/${encodeURIComponent(remoteId)}${shouldProbe ? '?probe=1' : ''}`
           );
           if (res.ok) {
             const data = await res.json();
             const txRecord = data?.transaction;
-            if (txRecord && applyDarajaTxSettlement(localTxId, remoteId, txRecord, kind, amountUsd, creditReal)) {
-              cancelled = true;
-              if (timeoutHandle) clearTimeout(timeoutHandle);
-              return;
+            if (txRecord) {
+              if (txRecord.status === 'PENDING') {
+                syncPendingTxProgress(localTxId, txRecord);
+              } else if (applyDarajaTxSettlement(localTxId, remoteId, txRecord, kind, amountUsd, creditReal)) {
+                cancelled = true;
+                if (timeoutHandle) clearTimeout(timeoutHandle);
+                return;
+              }
             }
           }
         } catch {
@@ -1309,7 +1388,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       // Quick initial probe at 400ms so fast Daraja callbacks confirm immediately
       scheduleNext(400);
     },
-    [applyDarajaTxSettlement]
+    [applyDarajaTxSettlement, syncPendingTxProgress]
   );
 
   const depositFunds = useCallback(
@@ -1415,16 +1494,43 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
 
-      let derivDepositUrl: string | undefined;
+      const isDerivDirectMethod =
+        params.method === 'DERIV_REAL_ACCOUNT' || params.method === 'DERIV_PAYMENT_AGENT';
+      const hasLiveDerivToken = Boolean(
+        realAccount.token &&
+          realAccount.token !== 'CR-NDERISKOOL-LIVE' &&
+          !realAccount.token.startsWith('CR-NDERISKOOL')
+      );
+
+      if (isDerivDirectMethod && creditReal && !hasLiveDerivToken) {
+        const fallbackUrl =
+          params.method === 'DERIV_PAYMENT_AGENT'
+            ? 'https://app.deriv.com/cashier/payment-agent'
+            : 'https://app.deriv.com/cashier/deposit';
+        return {
+          success: false,
+          cashierUrl: fallbackUrl,
+          message: `Connect your Deriv OAuth session or API Token (Payments scope) to initialize a live ${params.methodName} deposit for ${targetLoginId}, or open Deriv Official Cashier directly.`,
+        };
+      }
+
+      let derivDepositUrl: string | undefined =
+        params.method === 'DERIV_PAYMENT_AGENT'
+          ? 'https://app.deriv.com/cashier/payment-agent'
+          : undefined;
       let syncedWithDerivCashier = false;
-      if (creditReal && realAccount.token && realAccount.token !== 'CR-NDERISKOOL-LIVE') {
+      if (creditReal && hasLiveDerivToken) {
         const wsDep = await derivWsService.requestRealDeposit();
-        derivDepositUrl = wsDep.cashierUrl;
+        derivDepositUrl =
+          params.method === 'DERIV_PAYMENT_AGENT'
+            ? 'https://app.deriv.com/cashier/payment-agent'
+            : wsDep.cashierUrl;
         syncedWithDerivCashier = wsDep.syncedWithDeriv;
       }
 
       const reference = `DRV-DEP-${Math.floor(100000 + Math.random() * 900000)}`;
       const destinationOrSource = params.sourceDetails || 'Deriv Cashier';
+      const isPendingDerivCheckout = isDerivDirectMethod && creditReal;
 
       const tx: CashierTransaction = {
         id: `tx-dep-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
@@ -1439,39 +1545,51 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         destinationOrSource,
         reference,
         timestamp: Date.now(),
-        status: 'COMPLETED',
+        status: isPendingDerivCheckout ? 'PENDING' : 'COMPLETED',
+        gatewayStatus: isPendingDerivCheckout ? 'DERIV_CASHIER_REQUIRED' : undefined,
         cashierUrl: derivDepositUrl,
         note:
           params.note ||
-          `Deposit via ${params.methodName} to ${creditReal ? `Deriv Real (${targetLoginId})` : 'Demo Virtual'}`,
+          (isPendingDerivCheckout
+            ? `${params.methodName} session ready for ${targetLoginId} — complete checkout on Deriv and click Sync Deriv to update live balance.`
+            : `Deposit via ${params.methodName} to ${creditReal ? `Deriv Real (${targetLoginId})` : 'Demo Virtual'}`),
       };
 
-      if (creditReal) {
-        setRealAccount((prev) => ({
-          ...prev,
-          balance: Number((prev.balance + params.amount).toFixed(2)),
-        }));
-      }
+      if (!isPendingDerivCheckout) {
+        if (creditReal) {
+          setRealAccount((prev) => ({
+            ...prev,
+            balance: Number((prev.balance + params.amount).toFixed(2)),
+          }));
+        }
 
-      if ((creditReal && account.isReal) || (!creditReal && !account.isReal)) {
-        setAccount((prev) => ({
-          ...prev,
-          balance: Number((prev.balance + params.amount).toFixed(2)),
-        }));
+        if ((creditReal && account.isReal) || (!creditReal && !account.isReal)) {
+          setAccount((prev) => ({
+            ...prev,
+            balance: Number((prev.balance + params.amount).toFixed(2)),
+          }));
+        }
       }
 
       setCashierTransactions((prev) => [tx, ...prev]);
       soundManager.playWinSound();
       setActiveToast(
-        `DEPOSIT CONFIRMED: +$${params.amount.toFixed(2)} USD to ${
-          creditReal ? `Deriv Real (${targetLoginId})` : 'Demo Virtual'
-        }! Ref: ${reference}`
+        isPendingDerivCheckout
+          ? `DERIV CASHIER READY: Complete $${params.amount.toFixed(2)} USD deposit for ${targetLoginId} and click Sync Deriv.`
+          : `DEPOSIT CONFIRMED: +$${params.amount.toFixed(2)} USD to ${
+              creditReal ? `Deriv Real (${targetLoginId})` : 'Demo Virtual'
+            }! Ref: ${reference}`
       );
 
       return {
         success: true,
-        message: syncedWithDerivCashier
-          ? `Deposit of $${params.amount.toFixed(2)} USD initialized for connected Deriv Real Account (${targetLoginId}). Use the Official Deriv Deposit link to fund via card/crypto/payment agent and click Sync Balance.`
+        pendingConfirmation: isPendingDerivCheckout,
+        message: isPendingDerivCheckout
+          ? `${params.methodName} session initialized for ${targetLoginId} ($${params.amount.toFixed(
+              2
+            )} USD). Complete payment via the Deriv Cashier link below, then click Sync Deriv to refresh your live balance.`
+          : syncedWithDerivCashier
+          ? `Deposit of $${params.amount.toFixed(2)} USD initialized for connected Deriv Real Account (${targetLoginId}).`
           : `Successfully deposited $${params.amount.toFixed(2)} USD into ${
               creditReal ? `your Deriv Real Account (${targetLoginId})` : 'your Demo Virtual account'
             }.`,
@@ -1885,23 +2003,17 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
       }
 
-      // Strictly block client-side unverified confirmation for Safaricom M-Pesa, Valtex, PayHero, or KCB Bank transactions
+      // Strictly block client-side unverified confirmation for Safaricom M-Pesa or KCB Bank transactions
       if (
         target.method === 'MPESA' ||
-        target.method === 'VALTEX' ||
-        target.method === 'PAYHERO' ||
         target.method === 'KCB_BANK' ||
-        (Boolean(target.conversationId) && target.method !== 'D_CASH')
+        Boolean(target.conversationId)
       ) {
         return {
           success: false,
           message:
             target.method === 'KCB_BANK'
               ? 'KCB App direct transfers can only be marked Confirmed after KCB Buni IPN, Daraja B2B, or bank receipt confirmation. Click Verify Status.'
-              : target.method === 'PAYHERO'
-              ? 'PayHero transactions can only be marked Confirmed after PayHero returns a verified confirmation webhook or API status. Click Verify Status.'
-              : target.method === 'VALTEX'
-              ? 'Valtex transactions can only be marked Confirmed after Valtex returns a verified confirmation webhook or API response. Click Verify Status.'
               : 'M-Pesa transactions can only be marked Confirmed when Safaricom returns a verified payment result callback. Click Check Status or Query Safaricom.',
         };
       }
@@ -1961,21 +2073,6 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         )
       );
 
-      if (target.method === 'D_CASH') {
-        const remoteId = target.conversationId || target.reference || target.id;
-        fetch('/api/mpesa/confirm', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            id: remoteId,
-            receipt: cleaned,
-            phone: target.destinationOrSource,
-            usdAmount: target.amount,
-            kesAmount: usdToKes(target.amount),
-          }),
-        }).catch(() => {});
-      }
-
       soundManager.playCashOutSound();
       setActiveToast(
         `${target.type === 'WITHDRAWAL' ? 'Withdrawal' : 'Transaction'} Confirmed (${cleaned})`
@@ -1992,7 +2089,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     );
     const pendingWthRows = currentTxs.filter(
       (t) =>
-        (t.method === 'MPESA' || t.method === 'DERIV_P2P' || t.method === 'D_CASH') &&
+        (t.method === 'MPESA' || t.method === 'DERIV_P2P') &&
         t.type === 'WITHDRAWAL' &&
         t.status === 'PENDING'
     );
@@ -2319,9 +2416,6 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           if (
             item.method !== 'DERIV_P2P' &&
             item.method !== 'MPESA' &&
-            item.method !== 'D_CASH' &&
-            item.method !== 'VALTEX' &&
-            item.method !== 'PAYHERO' &&
             item.method !== 'KCB_BANK'
           ) {
             return item;
@@ -2360,14 +2454,8 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               (isDerivConfirmed
                 ? `Deriv DP2P escrow #${derivMatch?.id} confirmed (${receipt}).`
                 : `${receipt} Confirmed by ${
-                    item.method === 'KCB_BANK'
-                      ? 'KCB App'
-                      : item.method === 'PAYHERO'
-                      ? 'PayHero'
-                      : item.method === 'VALTEX'
-                      ? 'Valtex'
-                      : 'Safaricom M-Pesa'
-                  }.`);
+                  item.method === 'KCB_BANK' ? 'KCB App' : 'Safaricom M-Pesa'
+                }.`);
 
             const isStandalone = Boolean(item.standaloneTransfer || item.fundingSource === 'STANDALONE_GATEWAY');
             if (!settledP2pTxIdsRef.current.has(item.id)) {
@@ -2398,10 +2486,6 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               gatewayStatus:
                 item.method === 'KCB_BANK'
                   ? ('KCB_CONFIRMED' as const)
-                  : item.method === 'PAYHERO'
-                  ? ('PAYHERO_CONFIRMED' as const)
-                  : item.method === 'VALTEX'
-                  ? ('VALTEX_CONFIRMED' as const)
                   : ('DARAJA_CONFIRMED' as const),
               gatewayEnvironment: apiMatch?.environment || apiEnvironment || item.gatewayEnvironment,
               safaricomConfirmationText: apiMatch?.safaricomConfirmationText || item.safaricomConfirmationText,
@@ -2425,8 +2509,6 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               !isStandalone &&
               item.type === 'WITHDRAWAL' &&
               (item.gatewayStatus === 'AWAITING_MPESA_CALLBACK' ||
-                item.gatewayStatus === 'AWAITING_VALTEX_CALLBACK' ||
-                item.gatewayStatus === 'AWAITING_PAYHERO_CALLBACK' ||
                 item.gatewayStatus === 'AWAITING_KCB_CALLBACK') &&
               !settledP2pTxIdsRef.current.has(item.id)
             ) {
@@ -2482,7 +2564,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
               gatewayStatus:
                 rec.status === 'COMPLETED'
                   ? 'DARAJA_CONFIRMED'
-                  : 'AWAITING_MPESA_CALLBACK',
+                  : 'DERIV_CASHIER_REQUIRED',
               gatewayEnvironment: rec.environment || apiEnvironment,
               safaricomConfirmationText: rec.safaricomConfirmationText,
               receiverPublicName: rec.receiverPublicName,
@@ -2602,8 +2684,6 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const wasDeducted =
         !isStandalone &&
         (target.gatewayStatus === 'AWAITING_MPESA_CALLBACK' ||
-          target.gatewayStatus === 'AWAITING_VALTEX_CALLBACK' ||
-          target.gatewayStatus === 'AWAITING_PAYHERO_CALLBACK' ||
           target.gatewayStatus === 'AWAITING_KCB_CALLBACK') &&
         !settledP2pTxIdsRef.current.has(txId);
       settledP2pTxIdsRef.current.add(txId);
@@ -2616,6 +2696,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
 
+      const cancelTs = Date.now();
       setCashierTransactions((prev) =>
         prev.map((item) =>
           item.id === txId
@@ -2623,6 +2704,16 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 ...item,
                 status: 'REJECTED',
                 note: 'Cancelled by user before gateway confirmation',
+                lifecycleEvents: mergeLifecycleEvents(item.lifecycleEvents, [
+                  {
+                    id: `ev-cancel-${cancelTs}`,
+                    stage: 'REJECTED',
+                    label: 'Transfer Cancelled',
+                    detail: 'Cancelled by user before gateway confirmation',
+                    source: 'USER_ACTION',
+                    timestamp: cancelTs,
+                  },
+                ]),
               }
             : item
         )
@@ -2883,762 +2974,6 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [account.isReal, account.loginId, autoConfirmWithdrawals, pollDarajaTx, realAccount.balance, realAccount.loginId, refreshP2pTransactions, safaricomPhone, updateSafaricomPhone]
   );
 
-  const createDCashTransaction = useCallback(
-    async (params: {
-      direction: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER';
-      usdAmount: number;
-      kesAmount: number;
-      phone: string;
-      dcashTag?: string;
-      agentLoginId: string;
-      agentName: string;
-      verificationCode?: string;
-      targetAccount?: 'CURRENT' | 'REAL';
-      fundingSource?: 'STANDALONE_GATEWAY' | 'DERIV_REAL';
-    }) => {
-      if (params.usdAmount < 10) {
-        return { success: false, message: 'Minimum D Cash App transaction is $10.00 USD.' };
-      }
-
-      const parsedPhone = normalizeKenyanPhone(params.phone || safaricomPhone);
-      if (!parsedPhone.valid) {
-        return {
-          success: false,
-          message: 'Enter a valid Safaricom M-Pesa number linked to D Cash App (e.g. 0793950512).',
-        };
-      }
-
-      updateSafaricomPhone(parsedPhone.local);
-
-      const resolvedFundingSource: 'STANDALONE_GATEWAY' | 'DERIV_REAL' =
-        params.fundingSource || (params.direction === 'TRANSFER' ? 'STANDALONE_GATEWAY' : 'DERIV_REAL');
-      const isStandalone = resolvedFundingSource === 'STANDALONE_GATEWAY';
-
-      if (!isStandalone && params.direction === 'WITHDRAWAL' && params.usdAmount > realAccount.balance) {
-        return {
-          success: false,
-          message: `Insufficient Deriv Real balance ($${realAccount.balance.toFixed(2)} available on ${realAccount.loginId}).`,
-        };
-      }
-
-      const creditReal = isStandalone
-        ? false
-        : params.direction === 'WITHDRAWAL'
-        ? true
-        : params.targetAccount === 'REAL' || account.isReal;
-      const targetLoginId = isStandalone ? undefined : creditReal ? realAccount.loginId : account.loginId;
-      const paymentAgentCashierUrl = 'https://app.deriv.com/cashier/payment-agent';
-      const resolvedDcashTag = (params.dcashTag || parsedPhone.local).trim();
-
-      // 1) For REAL WITHDRAWAL (Deriv-linked only): if user entered a Deriv email verification code and WS is authorized, call live paymentagent_withdraw
-      let livePaTxId: string | undefined;
-      let livePaError: string | undefined;
-      if (!isStandalone && params.direction === 'WITHDRAWAL' && params.verificationCode?.trim()) {
-        const paRes = await derivWsService.requestPaymentAgentWithdrawal({
-          paymentagentLoginid: params.agentLoginId,
-          amount: params.usdAmount,
-          currency: realAccount.currency || 'USD',
-          verificationCode: params.verificationCode.trim(),
-          description: `D Cash App (${resolvedDcashTag}) payout to ${parsedPhone.local}`,
-          token: realAccount.token,
-        });
-        if (paRes.liveExecuted && paRes.transactionId) {
-          livePaTxId = paRes.transactionId;
-          appendClientDiagnosticLog({
-            source: 'DERIV_WS',
-            channel: 'D_CASH',
-            method: 'WS',
-            endpoint: 'ws.derivws.com -> paymentagent_withdraw',
-            httpStatus: 200,
-            outcome: 'OK',
-            phoneOrTarget: `${parsedPhone.local} (Agent: ${params.agentLoginId})`,
-            usdAmount: params.usdAmount,
-            kesAmount: params.kesAmount,
-            reference: paRes.transactionId,
-            summary: `Live Deriv paymentagent_withdraw executed (#${paRes.transactionId}).`,
-            responsePayload: { liveExecuted: true, transactionId: paRes.transactionId },
-          });
-        } else {
-          livePaError = paRes.error;
-          appendClientDiagnosticLog({
-            source: 'DERIV_WS',
-            channel: 'D_CASH',
-            method: 'WS',
-            endpoint: 'ws.derivws.com -> paymentagent_withdraw',
-            httpStatus: 400,
-            outcome: 'REJECTED',
-            phoneOrTarget: `${parsedPhone.local} (Agent: ${params.agentLoginId})`,
-            usdAmount: params.usdAmount,
-            kesAmount: params.kesAmount,
-            summary: paRes.error || 'Deriv paymentagent_withdraw failed.',
-            responsePayload: { liveExecuted: false, error: paRes.error },
-          });
-        }
-      } else if (!isStandalone && params.direction === 'WITHDRAWAL') {
-        const hasRealToken = Boolean(realAccount.token && realAccount.token !== 'CR-NDERISKOOL-LIVE');
-        appendClientDiagnosticLog({
-          source: 'DERIV_WS',
-          channel: 'D_CASH',
-          method: 'WS',
-          endpoint: 'ws.derivws.com -> paymentagent_withdraw',
-          httpStatus: hasRealToken ? 422 : 401,
-          outcome: 'WARNING',
-          phoneOrTarget: `${parsedPhone.local} (Agent: ${params.agentLoginId})`,
-          usdAmount: params.usdAmount,
-          kesAmount: params.kesAmount,
-          summary: hasRealToken
-            ? 'Deriv Email Verification Code missing — skipped live paymentagent_withdraw; queued via D Cash server bridge.'
-            : `No live Deriv API token connected (${realAccount.loginId}) — skipped live paymentagent_withdraw.`,
-          responsePayload: {
-            hasRealToken,
-            hasVerificationCode: Boolean(params.verificationCode?.trim()),
-            agentLoginId: params.agentLoginId,
-          },
-        });
-      }
-
-      // 2) Try D Cash App Server Bridge (/api/dcash/transfer — external API or built-in D Cash URL)
-      let bridgeConfigured = false;
-      let builtInBridgeActive = false;
-      let bridgeCompleted = false;
-      let bridgeRef: string | undefined;
-      let bridgeReceipt: string | undefined;
-      let bridgeError: string | undefined;
-      let bridgeTransferUrl: string | undefined;
-
-      if (!livePaTxId) {
-        try {
-          const res = await fetch('/api/dcash/transfer', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              direction: params.direction,
-              phone: parsedPhone.msisdn,
-              usdAmount: params.usdAmount,
-              kesAmount: params.kesAmount,
-              loginId: targetLoginId,
-              standalone: isStandalone,
-              dcashTag: resolvedDcashTag,
-              agentLoginId: params.agentLoginId,
-            }),
-          });
-          const data = await res.json();
-          bridgeTransferUrl = data?.transferUrl;
-          if (data?.configured) {
-            bridgeConfigured = true;
-            if (!res.ok) {
-              bridgeError = data?.error || 'D Cash App API rejected the request.';
-            } else {
-              bridgeRef = data?.reference;
-              bridgeReceipt = data?.mpesaReceipt;
-              bridgeCompleted = data?.status === 'COMPLETED';
-            }
-          } else if (data?.builtInBridge && res.ok) {
-            builtInBridgeActive = true;
-            bridgeRef = data?.reference;
-            bridgeReceipt = data?.mpesaReceipt;
-            bridgeCompleted = data?.status === 'COMPLETED';
-          }
-        } catch {
-          // Bridge unavailable; fall back to honest local escrow/cashier workflow
-        }
-      }
-
-      if (bridgeError) {
-        return {
-          success: false,
-          cashierUrl: isStandalone ? undefined : paymentAgentCashierUrl,
-          message: `D Cash App error: ${bridgeError}`,
-        };
-      }
-
-      const localTxId = `tx-dcash-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
-      const reference =
-        livePaTxId ||
-        bridgeReceipt ||
-        bridgeRef ||
-        `DCASH-${Math.floor(100000 + Math.random() * 900000)}`;
-
-      const isCompletedNow = Boolean(livePaTxId || bridgeCompleted);
-      const isAwaitingCallback = Boolean(bridgeConfigured && !bridgeCompleted);
-      const isBuiltInTracking = Boolean(builtInBridgeActive && bridgeRef && !bridgeCompleted);
-      const txType: 'DEPOSIT' | 'WITHDRAWAL' = params.direction === 'DEPOSIT' ? 'DEPOSIT' : 'WITHDRAWAL';
-
-      if (!isStandalone && params.direction === 'WITHDRAWAL' && (isCompletedNow || isAwaitingCallback)) {
-        const updatedBal = Number((realAccount.balance - params.usdAmount).toFixed(2));
-        setRealAccount((prev) => ({ ...prev, balance: updatedBal }));
-        if (account.isReal) {
-          setAccount((prev) => ({ ...prev, balance: updatedBal }));
-        }
-      }
-
-      const tx: CashierTransaction = {
-        id: localTxId,
-        type: txType,
-        amount: Number(params.usdAmount.toFixed(2)),
-        currency: 'USD',
-        method: 'D_CASH',
-        methodName: isStandalone
-          ? `D Cash Money Transfer (${params.agentName})`
-          : params.direction === 'DEPOSIT'
-          ? `D Cash App Deposit (${params.agentName})`
-          : `D Cash App Real Withdrawal (${params.agentName})`,
-        accountMode: creditReal ? 'REAL' : 'DEMO',
-        loginId: isStandalone ? 'STANDALONE' : targetLoginId,
-        standaloneTransfer: isStandalone,
-        fundingSource: resolvedFundingSource,
-        derivSynced: Boolean(livePaTxId),
-        destinationOrSource: `D Cash App (${resolvedDcashTag}) · ${parsedPhone.formatted}`,
-        reference,
-        mpesaReceipt: bridgeReceipt,
-        conversationId: bridgeRef,
-        timestamp: Date.now(),
-        status: isCompletedNow ? 'COMPLETED' : 'PENDING',
-        gatewayStatus: isCompletedNow
-          ? 'DARAJA_CONFIRMED'
-          : isAwaitingCallback || isStandalone
-          ? 'AWAITING_MPESA_CALLBACK'
-          : 'DERIV_CASHIER_REQUIRED',
-        cashierUrl: isStandalone ? undefined : paymentAgentCashierUrl,
-        note: isStandalone
-          ? `Independent D Cash Transfer $${params.usdAmount.toFixed(2)} (KES ${params.kesAmount.toLocaleString()}) -> ${resolvedDcashTag} (${parsedPhone.local})${bridgeTransferUrl ? ` · URL: ${bridgeTransferUrl}` : ''}`
-          : params.direction === 'DEPOSIT'
-          ? `D Cash Deposit $${params.usdAmount.toFixed(2)} (KES ${params.kesAmount.toLocaleString()}) from ${parsedPhone.local} -> ${targetLoginId} via ${params.agentLoginId}`
-          : `D Cash Real Withdrawal $${params.usdAmount.toFixed(2)} (KES ${params.kesAmount.toLocaleString()}) from ${realAccount.loginId} -> D Cash (${resolvedDcashTag} / ${parsedPhone.local})${
-              livePaError ? ` · ${livePaError}` : ''
-            }${bridgeTransferUrl ? ` · URL: ${bridgeTransferUrl}` : ''}`,
-      };
-
-      setCashierTransactions((prev) => [tx, ...prev]);
-
-      if ((isAwaitingCallback || isBuiltInTracking) && bridgeRef) {
-        pollDarajaTx(localTxId, bridgeRef, txType, params.usdAmount, creditReal);
-      }
-
-      if (!isStandalone && params.direction === 'DEPOSIT' && isCompletedNow) {
-        if (creditReal) {
-          setRealAccount((prev) => ({
-            ...prev,
-            balance: Number((prev.balance + params.usdAmount).toFixed(2)),
-          }));
-        }
-        if ((creditReal && account.isReal) || (!creditReal && !account.isReal)) {
-          setAccount((prev) => ({
-            ...prev,
-            balance: Number((prev.balance + params.usdAmount).toFixed(2)),
-          }));
-        }
-      }
-
-      if (txType === 'WITHDRAWAL') {
-        soundManager.playCashOutSound();
-      } else {
-        soundManager.playWinSound();
-      }
-
-      const msg = livePaTxId
-        ? `Live Deriv Payment Agent Real Withdrawal #${livePaTxId} executed via D Cash (${params.agentLoginId}) for $${params.usdAmount.toFixed(
-            2
-          )} USD (KES ${params.kesAmount.toLocaleString()}) to ${parsedPhone.local}.`
-        : isStandalone
-        ? `Independent D Cash Money Transfer ${reference} queued ($${params.usdAmount.toFixed(
-            2
-          )} USD = KES ${params.kesAmount.toLocaleString()} -> ${parsedPhone.local}) without Deriv dependency.`
-        : bridgeConfigured
-        ? `D Cash App ${params.direction.toLowerCase()} submitted (Ref: ${reference}) for KES ${params.kesAmount.toLocaleString()} (${parsedPhone.local}) — auto-confirmation active.`
-        : `D Cash Bridge URL Order ${reference} created ($${params.usdAmount.toFixed(
-            2
-          )} USD = KES ${params.kesAmount.toLocaleString()} via ${params.agentName} for ${
-            parsedPhone.local
-          }). Confirm via Deriv Payment Agent Cashier, webhook callback, or enter M-Pesa code below.`;
-
-      setActiveToast(
-        isCompletedNow
-          ? `D Cash Confirmed (${reference})`
-          : isStandalone
-          ? `D Cash Transfer ${reference} queued (Independent)`
-          : isAwaitingCallback
-          ? `D Cash order ${reference} submitted — auto-confirming...`
-          : `D Cash Bridge URL order ${reference} active.`
-      );
-
-      return {
-        success: true,
-        pendingConfirmation: !isCompletedNow,
-        liveExecuted: isCompletedNow,
-        tx,
-        cashierUrl: isStandalone ? undefined : paymentAgentCashierUrl,
-        message: msg,
-      };
-    },
-    [account.isReal, account.loginId, pollDarajaTx, realAccount.balance, realAccount.currency, realAccount.loginId, realAccount.token, safaricomPhone, updateSafaricomPhone]
-  );
-
-  const createValtexTransaction = useCallback(
-    async (params: {
-      direction: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER';
-      usdAmount: number;
-      kesAmount: number;
-      phone: string;
-      valtexAccountId?: string;
-      targetAccount?: 'CURRENT' | 'REAL';
-      fundingSource?: 'STANDALONE_GATEWAY' | 'DERIV_REAL';
-    }) => {
-      if (params.usdAmount < 10) {
-        return { success: false, message: 'Minimum Valtex transaction is $10.00 USD.' };
-      }
-
-      const parsedPhone = normalizeKenyanPhone(params.phone || safaricomPhone);
-      if (!parsedPhone.valid) {
-        return {
-          success: false,
-          message: 'Enter a valid Safaricom M-Pesa number linked to your Valtex wallet (e.g. 0728424076 or +254793950512).',
-        };
-      }
-
-      updateSafaricomPhone(parsedPhone.local);
-
-      const resolvedFundingSource: 'STANDALONE_GATEWAY' | 'DERIV_REAL' =
-        params.fundingSource || (params.direction === 'TRANSFER' ? 'STANDALONE_GATEWAY' : 'DERIV_REAL');
-      const isStandalone = resolvedFundingSource === 'STANDALONE_GATEWAY';
-
-      if (!isStandalone && params.direction === 'WITHDRAWAL' && params.usdAmount > realAccount.balance) {
-        return {
-          success: false,
-          message: `Insufficient Deriv Real balance ($${realAccount.balance.toFixed(2)} available on ${realAccount.loginId}).`,
-        };
-      }
-
-      const creditReal = isStandalone
-        ? false
-        : params.direction === 'WITHDRAWAL'
-        ? true
-        : params.targetAccount === 'REAL' || account.isReal;
-      const targetLoginId = isStandalone ? undefined : creditReal ? realAccount.loginId : account.loginId;
-      const resolvedValtexAccount = (params.valtexAccountId || parsedPhone.local).trim();
-
-      try {
-        const endpoint =
-          params.direction === 'TRANSFER'
-            ? '/api/valtex/v1/transfers'
-            : params.direction === 'WITHDRAWAL'
-            ? '/api/valtex/withdraw'
-            : '/api/valtex/deposit';
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            direction: params.direction,
-            phone: parsedPhone.msisdn,
-            valtexAccountId: resolvedValtexAccount,
-            usdAmount: params.usdAmount,
-            kesAmount: params.kesAmount,
-            standalone: isStandalone,
-            ...(targetLoginId ? { loginId: targetLoginId } : {}),
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.ok || !data.reference) {
-          return {
-            success: false,
-            message: String(data?.error || `Valtex gateway rejected request (HTTP ${res.status}).`),
-          };
-        }
-
-        const remoteRef = String(data.reference);
-        const isConfirmedNow = data.status === 'COMPLETED' && data.callbackVerified === true;
-        const localTxId = `tx-vtx-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
-        const txType: 'DEPOSIT' | 'WITHDRAWAL' = params.direction === 'DEPOSIT' ? 'DEPOSIT' : 'WITHDRAWAL';
-
-        if (!isStandalone) {
-          if (params.direction === 'WITHDRAWAL') {
-            const updatedBal = Number((realAccount.balance - params.usdAmount).toFixed(2));
-            setRealAccount((prev) => ({ ...prev, balance: updatedBal }));
-            if (account.isReal) {
-              setAccount((prev) => ({ ...prev, balance: updatedBal }));
-            }
-          } else if (isConfirmedNow && params.direction === 'DEPOSIT') {
-            if (creditReal) {
-              setRealAccount((prev) => ({ ...prev, balance: Number((prev.balance + params.usdAmount).toFixed(2)) }));
-            }
-            if ((creditReal && account.isReal) || (!creditReal && !account.isReal)) {
-              setAccount((prev) => ({ ...prev, balance: Number((prev.balance + params.usdAmount).toFixed(2)) }));
-            }
-          }
-        }
-
-        if (isConfirmedNow) {
-          settledP2pTxIdsRef.current.add(localTxId);
-        }
-
-        const tx: CashierTransaction = {
-          id: localTxId,
-          type: txType,
-          amount: Number(params.usdAmount.toFixed(2)),
-          currency: 'USD',
-          method: 'VALTEX',
-          methodName:
-            params.direction === 'TRANSFER'
-              ? 'Valtex Money Transfer'
-              : params.direction === 'DEPOSIT'
-              ? 'Valtex App Deposit'
-              : 'Valtex App Withdrawal',
-          accountMode: creditReal ? 'REAL' : 'DEMO',
-          loginId: isStandalone ? 'STANDALONE' : targetLoginId,
-          standaloneTransfer: isStandalone,
-          fundingSource: resolvedFundingSource,
-          derivSynced: false,
-          destinationOrSource: `Valtex (${resolvedValtexAccount}) · ${parsedPhone.formatted}`,
-          recipientPhone: parsedPhone.local,
-          recipientMsisdn: parsedPhone.msisdn,
-          valtexAccountId: resolvedValtexAccount,
-          callbackVerified: Boolean(isConfirmedNow),
-          reference: data.mpesaReceipt || remoteRef,
-          conversationId: remoteRef,
-          mpesaReceipt: data.mpesaReceipt,
-          timestamp: Date.now(),
-          status: isConfirmedNow ? 'COMPLETED' : 'PENDING',
-          gatewayStatus: isConfirmedNow ? 'VALTEX_CONFIRMED' : 'AWAITING_VALTEX_CALLBACK',
-          gatewayEnvironment: txType === 'WITHDRAWAL' ? 'production' : mpesaGatewayStatus.environment,
-          note: String(data.message || `Valtex ${params.direction.toLowerCase()} ${remoteRef} awaiting confirmation.`),
-        };
-
-        setCashierTransactions((prev) => [tx, ...prev]);
-        if (!isConfirmedNow) {
-          pollDarajaTx(localTxId, remoteRef, txType, params.usdAmount, creditReal);
-        }
-
-        if (txType === 'WITHDRAWAL') {
-          soundManager.playCashOutSound();
-        } else {
-          soundManager.playWinSound();
-        }
-        setActiveToast(
-          isConfirmedNow
-            ? `Valtex ${params.direction.toLowerCase()} Confirmed (${remoteRef})`
-            : `Valtex ${params.direction.toLowerCase()} (${remoteRef}) submitted — awaiting Valtex confirmation`
-        );
-
-        return {
-          success: true,
-          pendingConfirmation: !isConfirmedNow,
-          confirmed: isConfirmedNow,
-          tx,
-          callbackUrl: data.callbackUrl,
-          message: String(data.message || `Valtex transfer ${remoteRef} created.`),
-        };
-      } catch {
-        return {
-          success: false,
-          message: 'Network error communicating with Valtex server bridge (/api/valtex/*).',
-        };
-      }
-    },
-    [account.isReal, account.loginId, mpesaGatewayStatus.environment, pollDarajaTx, realAccount.balance, realAccount.loginId, safaricomPhone, updateSafaricomPhone]
-  );
-
-  const verifyValtexTransactionStatus = useCallback(
-    async (referenceOrId: string): Promise<{ ok: boolean; status?: string; message: string }> => {
-      const target = cashierTransactionsRef.current.find(
-        (t) => t.id === referenceOrId || t.conversationId === referenceOrId || t.reference === referenceOrId
-      );
-      const remoteRef = target?.conversationId || target?.reference || referenceOrId;
-      try {
-        const res = await fetch('/api/valtex/confirm', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reference: remoteRef }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok && data?.ok && data?.transaction) {
-          if (target) {
-            applyDarajaTxSettlement(
-              target.id,
-              remoteRef,
-              data.transaction,
-              target.type,
-              target.amount,
-              target.accountMode === 'REAL'
-            );
-          }
-          return {
-            ok: true,
-            status: 'COMPLETED',
-            message: String(data.transaction.safaricomConfirmationText || data.transaction.resultDesc || 'Confirmed by Valtex.'),
-          };
-        }
-        if (data?.transaction?.status === 'REJECTED' && target) {
-          applyDarajaTxSettlement(
-            target.id,
-            remoteRef,
-            data.transaction,
-            target.type,
-            target.amount,
-            target.accountMode === 'REAL'
-          );
-        }
-        return {
-          ok: false,
-          status: String(data?.status || 'PENDING'),
-          message: String(data?.error || 'Awaiting verified Valtex payment confirmation callback.'),
-        };
-      } catch {
-        return {
-          ok: false,
-          message: 'Unable to reach /api/valtex/confirm.',
-        };
-      }
-    },
-    [applyDarajaTxSettlement]
-  );
-
-  // PayHero Kenya App: Deposit (STK), Withdrawal (M-Pesa/Mobile), & Money Transfer (Independent without Deriv by default)
-  const createPayHeroTransaction = useCallback(
-    async (params: {
-      action: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER';
-      usdAmount: number;
-      kesAmount: number;
-      phone?: string;
-      transferRail?: 'mobile' | 'paybill' | 'till' | 'bank';
-      accountNumber?: string;
-      accountName?: string;
-      accountReference?: string;
-      bankCode?: string;
-      networkCode?: string;
-      targetAccount?: 'CURRENT' | 'REAL';
-      fundingSource?: 'STANDALONE_GATEWAY' | 'DERIV_REAL';
-    }) => {
-      if (params.usdAmount < 10) {
-        return { success: false, message: 'Minimum PayHero transaction is $10.00 USD.' };
-      }
-
-      const transferRail = params.transferRail || 'mobile';
-      const parsedPhone = params.phone ? normalizeKenyanPhone(params.phone) : normalizeKenyanPhone(safaricomPhone);
-      if (params.action !== 'TRANSFER' || transferRail === 'mobile') {
-        if (!parsedPhone.valid) {
-          return {
-            success: false,
-            message: 'Enter a valid Kenyan mobile number for PayHero (e.g. 0728424076 or +254793950512).',
-          };
-        }
-        updateSafaricomPhone(parsedPhone.local);
-      } else if (!params.accountNumber || params.accountNumber.trim().length < 4) {
-        return {
-          success: false,
-          message: `Enter a valid ${transferRail.toUpperCase()} account/till/paybill number.`,
-        };
-      } else if (transferRail === 'bank' && !params.bankCode?.trim()) {
-        return {
-          success: false,
-          message: 'Enter a valid PayHero bank code for bank transfer.',
-        };
-      }
-
-      const resolvedFundingSource: 'STANDALONE_GATEWAY' | 'DERIV_REAL' =
-        params.fundingSource || (params.action === 'TRANSFER' ? 'STANDALONE_GATEWAY' : 'DERIV_REAL');
-      const isStandalone = resolvedFundingSource === 'STANDALONE_GATEWAY';
-      const isDebit = params.action === 'WITHDRAWAL' || params.action === 'TRANSFER';
-
-      if (!isStandalone && isDebit && params.usdAmount > realAccount.balance) {
-        return {
-          success: false,
-          message: `Insufficient Deriv Real balance ($${realAccount.balance.toFixed(2)} available on ${realAccount.loginId}).`,
-        };
-      }
-
-      const creditReal = isStandalone ? false : isDebit ? true : params.targetAccount === 'REAL' || account.isReal;
-      const targetLoginId = isStandalone ? undefined : creditReal ? realAccount.loginId : account.loginId;
-
-      try {
-        const endpoint =
-          params.action === 'DEPOSIT'
-            ? '/api/payhero/deposit'
-            : params.action === 'WITHDRAWAL'
-            ? '/api/payhero/withdraw'
-            : '/api/payhero/transfer';
-
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: params.action,
-            transferRail,
-            phone: parsedPhone.valid ? parsedPhone.msisdn : undefined,
-            accountNumber: params.accountNumber?.trim(),
-            accountName: params.accountName?.trim(),
-            accountReference: params.accountReference?.trim(),
-            bankCode: params.bankCode?.trim(),
-            networkCode: params.networkCode?.trim() || '63902',
-            usdAmount: params.usdAmount,
-            kesAmount: params.kesAmount,
-            standalone: isStandalone,
-            ...(targetLoginId ? { loginId: targetLoginId } : {}),
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.ok || !data.reference) {
-          return {
-            success: false,
-            message: String(data?.error || `PayHero gateway rejected request (HTTP ${res.status}).`),
-          };
-        }
-
-        const remoteRef = String(data.reference);
-        const isConfirmedNow = data.status === 'COMPLETED' && data.callbackVerified === true;
-        const localTxId = `tx-ph-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
-        const txDirection: 'DEPOSIT' | 'WITHDRAWAL' = isDebit ? 'WITHDRAWAL' : 'DEPOSIT';
-
-        if (!isStandalone) {
-          if (isDebit) {
-            const updatedBal = Number((realAccount.balance - params.usdAmount).toFixed(2));
-            setRealAccount((prev) => ({ ...prev, balance: updatedBal }));
-            if (account.isReal) {
-              setAccount((prev) => ({ ...prev, balance: updatedBal }));
-            }
-          } else if (isConfirmedNow) {
-            if (creditReal) {
-              setRealAccount((prev) => ({ ...prev, balance: Number((prev.balance + params.usdAmount).toFixed(2)) }));
-            }
-            if ((creditReal && account.isReal) || (!creditReal && !account.isReal)) {
-              setAccount((prev) => ({ ...prev, balance: Number((prev.balance + params.usdAmount).toFixed(2)) }));
-            }
-          }
-        }
-
-        if (isConfirmedNow) {
-          settledP2pTxIdsRef.current.add(localTxId);
-        }
-
-        const targetDisplay =
-          data.targetLabel ||
-          (transferRail !== 'mobile' && params.accountNumber
-            ? `${transferRail.toUpperCase()} ${params.accountNumber}`
-            : parsedPhone.formatted);
-
-        const tx: CashierTransaction = {
-          id: localTxId,
-          type: txDirection,
-          amount: Number(params.usdAmount.toFixed(2)),
-          currency: 'USD',
-          method: 'PAYHERO',
-          methodName:
-            params.action === 'DEPOSIT'
-              ? 'PayHero STK Deposit'
-              : params.action === 'WITHDRAWAL'
-              ? isStandalone
-                ? 'PayHero Direct Payout'
-                : 'PayHero Withdrawal'
-              : `PayHero Money Transfer (${transferRail.toUpperCase()})`,
-          accountMode: creditReal ? 'REAL' : 'DEMO',
-          loginId: isStandalone ? 'STANDALONE' : targetLoginId,
-          standaloneTransfer: isStandalone,
-          fundingSource: resolvedFundingSource,
-          derivSynced: false,
-          destinationOrSource: `PayHero · ${targetDisplay}`,
-          recipientPhone: parsedPhone.valid ? parsedPhone.local : params.accountNumber?.trim(),
-          recipientMsisdn: parsedPhone.valid ? parsedPhone.msisdn : params.accountNumber?.trim(),
-          payheroAction: params.action,
-          transferRail,
-          callbackVerified: Boolean(isConfirmedNow),
-          reference: data.mpesaReceipt || remoteRef,
-          conversationId: remoteRef,
-          mpesaReceipt: data.mpesaReceipt,
-          timestamp: Date.now(),
-          status: isConfirmedNow ? 'COMPLETED' : 'PENDING',
-          gatewayStatus: isConfirmedNow ? 'PAYHERO_CONFIRMED' : 'AWAITING_PAYHERO_CALLBACK',
-          gatewayEnvironment: 'production',
-          note: String(data.message || `PayHero ${params.action.toLowerCase()} ${remoteRef} awaiting confirmation.`),
-        };
-
-        setCashierTransactions((prev) => [tx, ...prev]);
-        if (!isConfirmedNow) {
-          pollDarajaTx(localTxId, remoteRef, txDirection, params.usdAmount, creditReal);
-        }
-
-        if (isDebit) {
-          soundManager.playCashOutSound();
-        } else {
-          soundManager.playWinSound();
-        }
-        setActiveToast(
-          isConfirmedNow
-            ? `PayHero ${params.action.toLowerCase()} Confirmed (${remoteRef})`
-            : `PayHero ${params.action.toLowerCase()} (${remoteRef}) submitted — awaiting confirmation`
-        );
-
-        return {
-          success: true,
-          pendingConfirmation: !isConfirmedNow,
-          confirmed: isConfirmedNow,
-          tx,
-          callbackUrl: data.callbackUrl,
-          message: String(data.message || `PayHero ${params.action.toLowerCase()} ${remoteRef} created.`),
-        };
-      } catch {
-        return {
-          success: false,
-          message: 'Network error communicating with PayHero server bridge (/api/payhero/*).',
-        };
-      }
-    },
-    [account.isReal, account.loginId, pollDarajaTx, realAccount.balance, realAccount.loginId, safaricomPhone, updateSafaricomPhone]
-  );
-
-  const verifyPayHeroTransactionStatus = useCallback(
-    async (referenceOrId: string): Promise<{ ok: boolean; status?: string; message: string }> => {
-      const target = cashierTransactionsRef.current.find(
-        (t) => t.id === referenceOrId || t.conversationId === referenceOrId || t.reference === referenceOrId
-      );
-      const remoteRef = target?.conversationId || target?.reference || referenceOrId;
-      try {
-        const res = await fetch('/api/payhero/confirm', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reference: remoteRef }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok && data?.ok && data?.transaction) {
-          if (target) {
-            applyDarajaTxSettlement(
-              target.id,
-              remoteRef,
-              data.transaction,
-              target.type,
-              target.amount,
-              target.accountMode === 'REAL'
-            );
-          }
-          return {
-            ok: true,
-            status: 'COMPLETED',
-            message: String(data.transaction.safaricomConfirmationText || data.transaction.resultDesc || 'Confirmed by PayHero.'),
-          };
-        }
-        if (data?.transaction?.status === 'REJECTED' && target) {
-          applyDarajaTxSettlement(
-            target.id,
-            remoteRef,
-            data.transaction,
-            target.type,
-            target.amount,
-            target.accountMode === 'REAL'
-          );
-        }
-        return {
-          ok: false,
-          status: String(data?.status || 'PENDING'),
-          message: String(data?.error || 'Awaiting verified PayHero confirmation callback or API status.'),
-        };
-      } catch {
-        return {
-          ok: false,
-          message: 'Unable to reach /api/payhero/confirm.',
-        };
-      }
-    },
-    [applyDarajaTxSettlement]
-  );
-
   // KCB iBank & KCB App (Deposits, Withdrawals & Real Money Transfers)
   const createKcbDirectTransfer = useCallback(
     async (params: {
@@ -3646,11 +2981,13 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       kcbRail: 'kcb_account' | 'paybill_522522' | 'kcb_vooma' | 'pesalink';
       usdAmount: number;
       kesAmount: number;
+      targetPreset?: 'DEBIT_ACCOUNT' | 'IBANK_ACCOUNT' | 'CUSTOM';
+      sourceAccountNumber?: string;
       accountNumber?: string;
       accountName?: string;
       phone?: string;
       narration?: string;
-      dispatchVia?: 'auto' | 'buni' | 'daraja_b2b' | 'daraja_stk' | 'payhero_bank' | 'bridge';
+      dispatchVia?: 'auto' | 'buni' | 'daraja_b2b' | 'daraja_stk' | 'bridge';
       fundingSource?: 'STANDALONE_GATEWAY' | 'DERIV_REAL';
       targetAccount?: 'CURRENT' | 'REAL';
     }) => {
@@ -3675,6 +3012,9 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       const parsedPhone = params.phone ? normalizeKenyanPhone(params.phone) : null;
       const acct = (params.accountNumber || '').trim().replace(/\s+/g, '');
+      const usesConfiguredTarget =
+        params.targetPreset === 'DEBIT_ACCOUNT' || params.targetPreset === 'IBANK_ACCOUNT';
+
       if (params.kcbRail === 'kcb_vooma') {
         if (!parsedPhone || !parsedPhone.valid) {
           return {
@@ -3683,7 +3023,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           };
         }
         updateSafaricomPhone(parsedPhone.local);
-      } else if (action !== 'DEPOSIT' && !/^[A-Za-z0-9-]{6,20}$/.test(acct)) {
+      } else if (!usesConfiguredTarget && action !== 'DEPOSIT' && !/^[A-Za-z0-9-]{6,20}$/.test(acct)) {
         return {
           success: false,
           message: 'Enter a valid KCB iBank Account Number (6–20 digits/alphanumeric characters).',
@@ -3714,6 +3054,9 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             kcbRail: params.kcbRail,
             usdAmount: params.usdAmount,
             kesAmount: params.kesAmount,
+            targetPreset: params.targetPreset,
+            useConfiguredDebitAccount: params.targetPreset === 'DEBIT_ACCOUNT',
+            sourceAccountNumber: params.sourceAccountNumber?.trim() || undefined,
             accountNumber: acct || undefined,
             accountName: params.accountName?.trim() || undefined,
             phone: parsedPhone?.valid ? parsedPhone.msisdn : undefined,
@@ -3733,17 +3076,18 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         const remoteRef = String(data.reference);
         const isConfirmedNow = data.status === 'COMPLETED' && data.callbackVerified === true;
+        const isManualBridgeOnly = data.mode === 'KCB_WEBHOOK_BRIDGE';
         const localTxId = `tx-kcb-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
         const txDirection: 'DEPOSIT' | 'WITHDRAWAL' = isDebit ? 'WITHDRAWAL' : 'DEPOSIT';
 
         if (!isStandalone) {
-          if (isDebit) {
+          if (isDebit && !isManualBridgeOnly) {
             const updatedBal = Number((realAccount.balance - params.usdAmount).toFixed(2));
             setRealAccount((prev) => ({ ...prev, balance: updatedBal }));
             if (account.isReal) {
               setAccount((prev) => ({ ...prev, balance: updatedBal }));
             }
-          } else if (isConfirmedNow) {
+          } else if (!isDebit && isConfirmedNow) {
             if (creditReal) {
               setRealAccount((prev) => ({ ...prev, balance: Number((prev.balance + params.usdAmount).toFixed(2)) }));
             }
@@ -3770,6 +3114,42 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             : params.kcbRail === 'pesalink'
             ? 'PesaLink'
             : 'IFT';
+
+        const nowTs = Date.now();
+        const serverEvents: TxLifecycleEvent[] = Array.isArray(data?.lifecycleEvents)
+          ? data.lifecycleEvents
+          : [
+              {
+                id: `ev-init-${nowTs}`,
+                stage: 'INITIATED',
+                label:
+                  action === 'DEPOSIT'
+                    ? 'KCB-to-Deriv Transfer Initiated'
+                    : `KCB ${action} Initiated`,
+                detail: `$${Number(params.usdAmount).toFixed(2)} USD (KES ${Math.round(params.kesAmount).toLocaleString()}) · ${targetDisplay}`,
+                source: String(data.mode || 'KCB_GATEWAY'),
+                timestamp: nowTs,
+              },
+              isConfirmedNow
+                ? {
+                    id: `ev-done-${nowTs + 1}`,
+                    stage: 'COMPLETED',
+                    label: 'KCB Settlement Completed',
+                    detail: String(data.message || `Confirmed (${remoteRef})`),
+                    source: String(data.mode || 'KCB_GATEWAY'),
+                    timestamp: nowTs + 1,
+                  }
+                : {
+                    id: `ev-proc-${nowTs + 1}`,
+                    stage: 'PROCESSING',
+                    label: isManualBridgeOnly
+                      ? 'Awaiting KCB / Paybill 522522 IPN'
+                      : 'Processing via KCB Gateway',
+                    detail: String(data.message || `Ref ${remoteRef} awaiting confirmation.`),
+                    source: String(data.mode || 'KCB_GATEWAY'),
+                    timestamp: nowTs + 1,
+                  },
+            ];
 
         const tx: CashierTransaction = {
           id: localTxId,
@@ -3799,11 +3179,17 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           reference: data.mpesaReceipt || remoteRef,
           conversationId: remoteRef,
           mpesaReceipt: data.mpesaReceipt,
-          timestamp: Date.now(),
+          timestamp: nowTs,
           status: isConfirmedNow ? 'COMPLETED' : 'PENDING',
-          gatewayStatus: isConfirmedNow ? 'KCB_CONFIRMED' : 'AWAITING_KCB_CALLBACK',
+          gatewayStatus: isConfirmedNow
+            ? 'KCB_CONFIRMED'
+            : isManualBridgeOnly
+            ? 'GATEWAY_UNCONFIGURED'
+            : 'AWAITING_KCB_CALLBACK',
           gatewayEnvironment: 'production',
           note: String(data.message || `KCB iBank ${action.toLowerCase()} ${remoteRef} awaiting confirmation.`),
+          waitingReasons: Array.isArray(data?.waitingReasons) ? data.waitingReasons : undefined,
+          lifecycleEvents: serverEvents,
         };
 
         setCashierTransactions((prev) => [tx, ...prev]);
@@ -3870,20 +3256,36 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
             message: String(data.transaction.safaricomConfirmationText || data.transaction.resultDesc || 'Confirmed by KCB Bank.'),
           };
         }
-        if (data?.transaction?.status === 'REJECTED' && target) {
-          applyDarajaTxSettlement(
-            target.id,
-            remoteRef,
-            data.transaction,
-            target.type,
-            target.amount,
-            target.accountMode === 'REAL'
-          );
+        const resolvedReasons: string[] = Array.isArray(data?.waitingReasons)
+          ? data.waitingReasons
+          : Array.isArray(data?.transaction?.waitingReasons)
+          ? data.transaction.waitingReasons
+          : [];
+        if (data?.transaction && target) {
+          if (data.transaction.status === 'REJECTED') {
+            applyDarajaTxSettlement(
+              target.id,
+              remoteRef,
+              data.transaction,
+              target.type,
+              target.amount,
+              target.accountMode === 'REAL'
+            );
+          } else {
+            syncPendingTxProgress(target.id, {
+              ...data.transaction,
+              waitingReasons: resolvedReasons.length > 0 ? resolvedReasons : data.transaction.waitingReasons,
+            });
+          }
         }
         return {
           ok: false,
           status: String(data?.status || 'PENDING'),
-          message: String(data?.error || 'Awaiting verified KCB Buni IPN callback or bank receipt.'),
+          message: String(
+            data?.error ||
+              resolvedReasons[0] ||
+              'Awaiting verified KCB Buni IPN callback or bank receipt.'
+          ),
         };
       } catch {
         return {
@@ -3892,7 +3294,146 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
       }
     },
-    [applyDarajaTxSettlement]
+    [applyDarajaTxSettlement, syncPendingTxProgress]
+  );
+
+  const createDarajaB2bTransfer = useCallback(
+    async (params: {
+      partyB: string;
+      commandId: B2BCommandId;
+      accountReference: string;
+      usdAmount: number;
+      kesAmount: number;
+      requesterPhone?: string;
+      merchantName?: string;
+      standalone: boolean;
+    }): Promise<{
+      success: boolean;
+      message: string;
+      conversationId?: string;
+      tx?: CashierTransaction;
+    }> => {
+      const cleanPartyB = params.partyB.replace(/\D/g, '');
+      if (!cleanPartyB || cleanPartyB.length < 5) {
+        return {
+          success: false,
+          message: 'Enter a valid Paybill, BuyGoods Till, or Business Shortcode (5-12 digits, e.g. 247247).',
+        };
+      }
+      if (!Number.isFinite(params.kesAmount) || params.kesAmount < 10) {
+        return {
+          success: false,
+          message: 'Minimum Daraja B2B settlement amount is KES 10.',
+        };
+      }
+      if (!Number.isFinite(params.usdAmount) || params.usdAmount <= 0) {
+        return {
+          success: false,
+          message: 'USD amount must be greater than 0.',
+        };
+      }
+      if (!params.standalone && params.usdAmount > realAccount.balance) {
+        return {
+          success: false,
+          message: `Insufficient Deriv Real balance ($${realAccount.balance.toFixed(2)}). Enable Standalone B2B Transfer or lower the amount.`,
+        };
+      }
+
+      try {
+        const res = await fetch('/api/mpesa/b2b-transfer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            partyB: cleanPartyB,
+            commandId: params.commandId,
+            accountReference: params.accountReference,
+            usdAmount: params.usdAmount,
+            kesAmount: params.kesAmount,
+            requesterPhone: params.requesterPhone,
+            merchantName: params.merchantName,
+            loginId: params.standalone ? undefined : realAccount.loginId,
+            standalone: params.standalone,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok || !data?.conversationId) {
+          return {
+            success: false,
+            message: String(
+              data?.error || 'Safaricom Daraja B2B transfer was rejected or gateway secrets are incomplete.'
+            ),
+          };
+        }
+
+        const conversationId = String(data.conversationId);
+        const amountUsd = Number(params.usdAmount.toFixed(2));
+        if (!params.standalone) {
+          setRealAccount((prev) => ({
+            ...prev,
+            balance: Number(Math.max(0, prev.balance - amountUsd).toFixed(2)),
+          }));
+          if (account.isReal) {
+            setAccount((prev) => ({
+              ...prev,
+              balance: Number(Math.max(0, prev.balance - amountUsd).toFixed(2)),
+            }));
+          }
+        }
+
+        const localTxId = `tx-b2b-${conversationId}`;
+        const tx: CashierTransaction = {
+          id: localTxId,
+          type: 'WITHDRAWAL',
+          amount: amountUsd,
+          currency: 'USD',
+          method: 'DERIV_P2P',
+          methodName: 'Daraja B2B Paybill/Till',
+          accountMode: params.standalone ? 'DEMO' : 'REAL',
+          loginId: params.standalone ? 'STANDALONE' : realAccount.loginId,
+          standaloneTransfer: params.standalone,
+          fundingSource: params.standalone ? 'STANDALONE_GATEWAY' : 'DERIV_REAL',
+          derivSynced: false,
+          destinationOrSource: params.merchantName
+            ? `${params.merchantName} (${cleanPartyB})`
+            : `Paybill/Till ${cleanPartyB}`,
+          reference: conversationId,
+          conversationId,
+          timestamp: Date.now(),
+          status: 'PENDING',
+          gatewayStatus: 'AWAITING_MPESA_CALLBACK',
+          gatewayEnvironment: data.environment || 'production',
+          note: String(
+            data.message ||
+              `Daraja B2B (${params.commandId}) dispatched to ${cleanPartyB} · Ref: ${params.accountReference}`
+          ),
+        };
+
+        setCashierTransactions((prev) => {
+          if (prev.some((existing) => existing.id === localTxId || existing.conversationId === conversationId)) {
+            return prev;
+          }
+          return [tx, ...prev];
+        });
+        pollDarajaTx(localTxId, conversationId, 'WITHDRAWAL', amountUsd, !params.standalone);
+        soundManager.playCashOutSound();
+        setActiveToast(
+          `Daraja B2B dispatched to ${cleanPartyB} (${conversationId}) — awaiting Safaricom callback`
+        );
+
+        return {
+          success: true,
+          conversationId,
+          tx,
+          message: String(data.message || `Daraja B2B transfer queued (${conversationId}).`),
+        };
+      } catch {
+        return {
+          success: false,
+          message: 'Network error calling /api/mpesa/b2b-transfer.',
+        };
+      }
+    },
+    [account.isReal, pollDarajaTx, realAccount.balance, realAccount.loginId]
   );
 
   // Automatic Trade Rules & Signals State
@@ -4760,7 +4301,8 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const connectDerivToken = useCallback(
     async (
       token: string,
-      customAppId?: string
+      customAppId?: string,
+      oauthTokensByLoginId?: Record<string, string>
     ): Promise<{
       success: boolean;
       message?: string;
@@ -4776,13 +4318,17 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const isLiveVerified = Boolean(authData.isLiveVerified);
         const scopes: string[] = Array.isArray(authData.scopes) ? authData.scopes : ['read', 'trade'];
         const accountList: DerivSubAccount[] = Array.isArray(authData.account_list)
-          ? authData.account_list.map((a: any) => ({
-              loginid: String(a.loginid || ''),
-              currency: String(a.currency || 'USD'),
-              is_virtual: Boolean(a.is_virtual),
-              account_type: a.account_type ? String(a.account_type) : undefined,
-              landing_company_name: a.landing_company_name ? String(a.landing_company_name) : undefined,
-            }))
+          ? authData.account_list.map((a: any) => {
+              const id = String(a.loginid || '');
+              return {
+                loginid: id,
+                currency: String(a.currency || 'USD'),
+                is_virtual: Boolean(a.is_virtual),
+                account_type: a.account_type ? String(a.account_type) : undefined,
+                landing_company_name: a.landing_company_name ? String(a.landing_company_name) : undefined,
+                token: oauthTokensByLoginId?.[id] || (id === loginId ? token : undefined),
+              };
+            })
           : [];
 
         const realAcc: DerivAccount = {
@@ -4854,12 +4400,14 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     try {
       const params = new URLSearchParams(window.location.search);
       const oauthEntries: Array<{ acct: string; token: string; cur: string }> = [];
+      const tokenMap: Record<string, string> = {};
       for (let i = 1; i <= 10; i++) {
         const acct = params.get(`acct${i}`);
         const tok = params.get(`token${i}`);
         const cur = params.get(`cur${i}`) || 'USD';
         if (acct && tok) {
           oauthEntries.push({ acct, token: tok, cur });
+          tokenMap[acct] = tok;
         }
       }
       if (oauthEntries.length > 0) {
@@ -4875,7 +4423,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const cleanedUrl = `${window.location.pathname}${cleanedQuery ? `?${cleanedQuery}` : ''}${window.location.hash || ''}`;
         window.history.replaceState({}, document.title, cleanedUrl);
 
-        void connectDerivToken(preferredReal.token).then((res) => {
+        void connectDerivToken(preferredReal.token, undefined, tokenMap).then((res) => {
           if (res.success) {
             setActiveToast(`Deriv OAuth connected: ${preferredReal.acct}`);
           }
@@ -5010,6 +4558,184 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       };
     },
     [account.isReal, realAccount.balance, realAccount.currency, realAccount.token]
+  );
+
+  const withdrawViaDerivPaymentAgent = useCallback(
+    async (params: {
+      paymentagentLoginid: string;
+      paymentagentName: string;
+      amount: number;
+      currency?: string;
+      verificationCode: string;
+      recipientPhone?: string;
+      description?: string;
+    }) => {
+      const cashierUrl = 'https://app.deriv.com/cashier/payment-agent';
+      if (!Number.isFinite(params.amount) || params.amount < 10) {
+        return {
+          success: false,
+          liveExecuted: false,
+          cashierUrl,
+          message: 'Minimum Deriv Payment Agent withdrawal is $10.00 USD.',
+        };
+      }
+      if (params.amount > realAccount.balance) {
+        return {
+          success: false,
+          liveExecuted: false,
+          cashierUrl,
+          message: `Insufficient Deriv Real balance ($${realAccount.balance.toFixed(2)} available on ${realAccount.loginId}).`,
+        };
+      }
+      if (!params.paymentagentLoginid.trim() || !params.verificationCode.trim()) {
+        return {
+          success: false,
+          liveExecuted: false,
+          cashierUrl,
+          message: 'Select a Kenya Payment Agent and enter your Deriv email verification code.',
+        };
+      }
+
+      const paRes = await derivWsService.requestPaymentAgentWithdrawal({
+        paymentagentLoginid: params.paymentagentLoginid.trim(),
+        amount: params.amount,
+        currency: params.currency || realAccount.currency || 'USD',
+        verificationCode: params.verificationCode.trim(),
+        description:
+          params.description ||
+          `Deriv Payment Agent withdrawal via ${params.paymentagentName}${
+            params.recipientPhone ? ` (${params.recipientPhone})` : ''
+          }`,
+        token: realAccount.token,
+      });
+
+      if (!paRes.liveExecuted) {
+        appendClientDiagnosticLog({
+          source: 'DERIV_WS',
+          channel: 'DERIV_WS',
+          method: 'WS',
+          endpoint: 'ws.derivws.com -> paymentagent_withdraw',
+          httpStatus: 400,
+          outcome: 'REJECTED',
+          phoneOrTarget: `${params.paymentagentName} (${params.paymentagentLoginid})`,
+          usdAmount: params.amount,
+          summary: paRes.error || 'Deriv paymentagent_withdraw rejected.',
+          responsePayload: { error: paRes.error },
+        });
+        return {
+          success: false,
+          liveExecuted: false,
+          cashierUrl,
+          message:
+            paRes.error ||
+            'Deriv paymentagent_withdraw rejected. Ensure a live Payments-scoped Deriv token and valid email verification code are active.',
+        };
+      }
+
+      const txRef = paRes.transactionId || `PA-${Date.now()}`;
+      const nextBal = Number(Math.max(0, realAccount.balance - params.amount).toFixed(2));
+      const tx: CashierTransaction = {
+        id: `tx-pa-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+        type: 'WITHDRAWAL',
+        amount: Number(params.amount.toFixed(2)),
+        currency: params.currency || realAccount.currency || 'USD',
+        method: 'DERIV_PAYMENT_AGENT',
+        methodName: `Deriv Payment Agent (${params.paymentagentName})`,
+        accountMode: 'REAL',
+        loginId: realAccount.loginId,
+        derivSynced: true,
+        destinationOrSource: `${params.paymentagentName} (${params.paymentagentLoginid})${
+          params.recipientPhone ? ` -> ${params.recipientPhone}` : ''
+        }`,
+        recipientPhone: params.recipientPhone,
+        reference: txRef,
+        timestamp: Date.now(),
+        status: 'COMPLETED',
+        cashierUrl,
+        note: `Live Deriv paymentagent_withdraw #${txRef} from ${realAccount.loginId} via ${params.paymentagentLoginid}`,
+      };
+
+      setRealAccount((prev) => ({ ...prev, balance: nextBal }));
+      if (account.isReal) {
+        setAccount((prev) => ({ ...prev, balance: nextBal }));
+      }
+      setCashierTransactions((prev) => [tx, ...prev]);
+      soundManager.playCashOutSound();
+      setActiveToast(
+        `DERIV PAYMENT AGENT: -$${params.amount.toFixed(2)} USD sent via ${params.paymentagentName} (#${txRef})`
+      );
+      appendClientDiagnosticLog({
+        source: 'DERIV_WS',
+        channel: 'DERIV_WS',
+        method: 'WS',
+        endpoint: 'ws.derivws.com -> paymentagent_withdraw',
+        httpStatus: 200,
+        outcome: 'OK',
+        phoneOrTarget: `${params.paymentagentName} (${params.paymentagentLoginid})`,
+        usdAmount: params.amount,
+        reference: txRef,
+        summary: `Live paymentagent_withdraw completed (#${txRef}).`,
+      });
+
+      void derivWsService.refreshBalance().then((fresh) => {
+        if (typeof fresh === 'number') {
+          setRealAccount((prev) => ({ ...prev, balance: fresh }));
+          setAccount((prev) => (prev.isReal ? { ...prev, balance: fresh } : prev));
+        }
+      });
+
+      return {
+        success: true,
+        liveExecuted: true,
+        tx,
+        cashierUrl,
+        message: `Live Deriv paymentagent_withdraw executed (#${txRef}) via ${params.paymentagentName} (${params.paymentagentLoginid}). Remaining balance: $${nextBal.toFixed(2)} ${realAccount.currency}.`,
+      };
+    },
+    [
+      account.isReal,
+      appendClientDiagnosticLog,
+      realAccount.balance,
+      realAccount.currency,
+      realAccount.loginId,
+      realAccount.token,
+    ]
+  );
+
+  const selectRealAccountLoginId = useCallback(
+    async (loginId: string): Promise<{ ok: boolean; message: string }> => {
+      const cleanId = loginId.trim().toUpperCase();
+      if (!cleanId) {
+        return { ok: false, message: 'Select a valid Deriv account ID.' };
+      }
+      const matched = realAccount.accountList?.find(
+        (a) => a.loginid.toUpperCase() === cleanId
+      );
+      if (matched?.token && matched.token !== realAccount.token) {
+        const res = await connectDerivToken(matched.token, realAccount.appId);
+        return {
+          ok: res.success,
+          message: res.message || `Switched active Deriv account to ${cleanId}.`,
+        };
+      }
+      setRealAccount((prev) => ({
+        ...prev,
+        loginId: cleanId,
+        currency: matched?.currency || prev.currency,
+      }));
+      setAccount((prev) =>
+        prev.isReal
+          ? {
+              ...prev,
+              loginId: cleanId,
+              currency: matched?.currency || prev.currency,
+            }
+          : prev
+      );
+      setActiveToast(`Active Deriv Real account: ${cleanId}`);
+      return { ok: true, message: `Active Deriv Real account set to ${cleanId}.` };
+    },
+    [connectDerivToken, realAccount.accountList, realAccount.appId, realAccount.token]
   );
 
   const updateRealAccountId = useCallback((loginId: string) => {
@@ -5351,9 +5077,11 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         account,
         realAccount,
         updateRealAccountId,
+        selectRealAccountLoginId,
         connectDerivToken,
         syncDerivRealBalance,
         transferBetweenDerivAccounts,
+        withdrawViaDerivPaymentAgent,
         disconnectDerivToken,
         resetDemoBalance,
         switchAccountMode,
@@ -5409,13 +5137,9 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         syncMpesaBalance,
         cancelPendingWithdrawal,
         createDp2pMpesaOrder,
-        createDCashTransaction,
-        createValtexTransaction,
-        verifyValtexTransactionStatus,
-        createPayHeroTransaction,
-        verifyPayHeroTransactionStatus,
         createKcbDirectTransfer,
         verifyKcbTransferStatus,
+        createDarajaB2bTransfer,
         p2pAutoRefreshEnabled,
         setP2pAutoRefreshEnabled,
         p2pLastRefreshedAt,
@@ -5431,7 +5155,11 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         cashierTab,
         setCashierTab,
         openCashier,
+        isKcbDebitDrawerOpen,
+        setIsKcbDebitDrawerOpen,
+        openKcbDebitDrawer,
         isWsConnected,
+        mpesaSseConnected,
         lastTick,
         recentDigits,
       }}

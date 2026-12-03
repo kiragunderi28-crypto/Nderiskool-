@@ -273,15 +273,23 @@ export const DerivConnectModal: React.FC = () => {
                 </button>
               </div>
 
-              {showAdvancedAppId && (
+              {tokenInput.trim().startsWith('pat_') && (
+                <div className="mt-2 p-2.5 bg-sky-50 border border-sky-200 rounded-lg text-sky-900 text-[11px]">
+                  <strong>Deriv PAT detected (developers.deriv.com):</strong> Requires your registered PAT{' '}
+                  <strong>Deriv App ID</strong> and <strong>read + trade + payment</strong> scopes. Legacy App ID{' '}
+                  <code className="font-mono">1089</code> works only with classic WS tokens or registered PAT overrides.
+                </div>
+              )}
+
+              {(showAdvancedAppId || tokenInput.trim().startsWith('pat_')) && (
                 <div className="mt-2 p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-2">
                   <span className="text-[11px] text-slate-600 font-medium">Deriv App ID:</span>
                   <input
                     type="text"
                     value={appIdInput}
-                    onChange={(e) => setAppIdInput(e.target.value.replace(/\D/g, ''))}
-                    placeholder="1089"
-                    className="w-28 px-2 py-1 bg-white border border-slate-300 rounded font-mono text-xs text-slate-900 focus:outline-none"
+                    onChange={(e) => setAppIdInput(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''))}
+                    placeholder="1089 or PAT App ID"
+                    className="w-40 px-2 py-1 bg-white border border-slate-300 rounded font-mono text-xs text-slate-900 focus:outline-none"
                   />
                 </div>
               )}

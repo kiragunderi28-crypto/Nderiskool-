@@ -2,6 +2,8 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useTrading } from '../context/TradingContext';
 import { useBiometric } from '../context/BiometricContext';
 import { KES_PER_USD_RATE, normalizeKenyanPhone, usdToKes } from '../utils/mpesa';
+import { DerivAuthGuardBar } from './DerivAuthGuardBar';
+import { KcbTransferTracker } from './KcbTransferTracker';
 import {
   AlertCircle,
   ArrowDownLeft,
@@ -27,13 +29,12 @@ interface KcbBridgeStatus {
   connected: boolean;
   ibankConnected: boolean;
   environment: 'sandbox' | 'production';
-  mode: 'KCB_BUNI_API' | 'DARAJA_B2B_522522' | 'PAYHERO_BANK_01' | 'KCB_WEBHOOK_BRIDGE';
+  mode: 'KCB_BUNI_API' | 'DARAJA_B2B_522522' | 'KCB_WEBHOOK_BRIDGE';
   buniBaseUrl: string;
   ibankPortalUrl: string;
   buniConfigured: boolean;
   darajaB2bConfigured: boolean;
   darajaStkConfigured: boolean;
-  payheroBank01Ready: boolean;
   debitAccountMasked?: string;
   ibankAccountMasked?: string;
   webhookSecretConfigured: boolean;
@@ -89,6 +90,7 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
     createKcbDirectTransfer,
     verifyKcbTransferStatus,
     cancelPendingWithdrawal,
+    openKcbDebitDrawer,
   } = useTrading();
   const { requireStepUpAuth } = useBiometric();
 
@@ -143,7 +145,7 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
   });
   const [narration, setNarration] = useState<string>('');
   const [dispatchVia, setDispatchVia] = useState<
-    'auto' | 'buni' | 'daraja_b2b' | 'daraja_stk' | 'payhero_bank' | 'bridge'
+    'auto' | 'buni' | 'daraja_b2b' | 'daraja_stk' | 'bridge'
   >('auto');
   const [targetAccount, setTargetAccount] = useState<'REAL' | 'CURRENT'>('REAL');
   const [transferFundingSource, setTransferFundingSource] = useState<'STANDALONE_GATEWAY' | 'DERIV_REAL'>(
@@ -178,6 +180,13 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
 
   const [ipnFeed, setIpnFeed] = useState<KcbIpnWebhookItem[]>([]);
   const [isLoadingIpn, setIsLoadingIpn] = useState<boolean>(false);
+  const [ipnVerifyState, setIpnVerifyState] = useState<{
+    loading: boolean;
+    checked: boolean;
+    ok?: boolean;
+    publicReachable?: boolean;
+    summary?: string;
+  }>({ loading: false, checked: false });
 
   const [statusInfo, setStatusInfo] = useState<KcbBridgeStatus>(() => {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
@@ -192,7 +201,6 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
       buniConfigured: false,
       darajaB2bConfigured: false,
       darajaStkConfigured: false,
-      payheroBank01Ready: false,
       webhookSecretConfigured: false,
       kcbPaybill: '522522',
       companyCode: 'KE0010001',
@@ -224,7 +232,7 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
 
   // Reset dispatch route override if switching actions to an incompatible route
   useEffect(() => {
-    if (action === 'DEPOSIT' && (dispatchVia === 'daraja_b2b' || dispatchVia === 'payhero_bank')) {
+    if (action === 'DEPOSIT' && dispatchVia === 'daraja_b2b') {
       setDispatchVia('auto');
     } else if (action !== 'DEPOSIT' && dispatchVia === 'daraja_stk') {
       setDispatchVia('auto');
@@ -248,7 +256,6 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
           buniConfigured: Boolean(data.buniConfigured),
           darajaB2bConfigured: Boolean(data.darajaB2bConfigured),
           darajaStkConfigured: Boolean(data.darajaStkConfigured),
-          payheroBank01Ready: Boolean(data.payheroBank01Ready),
           debitAccountMasked: data.debitAccountMasked || undefined,
           ibankAccountMasked: data.ibankAccountMasked || undefined,
           webhookSecretConfigured: Boolean(data.webhookSecretConfigured),
@@ -286,6 +293,34 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
       setIsLoadingIpn(false);
     }
   }, []);
+
+  const handleVerifyKcbIpn = async () => {
+    setIpnVerifyState({ loading: true, checked: false });
+    try {
+      const res = await fetch('/api/kcb/ipn/test-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      setIpnVerifyState({
+        loading: false,
+        checked: true,
+        ok: Boolean(data.ok),
+        publicReachable: Boolean(data.publicReachable),
+        summary: String(data.summary || data.error || 'KCB IPN check completed.'),
+      });
+      await loadKcbIpnFeed();
+    } catch {
+      setIpnVerifyState({
+        loading: false,
+        checked: true,
+        ok: false,
+        publicReachable: false,
+        summary: 'Unable to reach /api/kcb/ipn/test-verify.',
+      });
+    }
+  };
 
   useEffect(() => {
     loadKcbStatus();
@@ -495,8 +530,6 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
       ? `KCB BUNI API (${statusInfo.environment.toUpperCase()})`
       : statusInfo.mode === 'DARAJA_B2B_522522'
       ? 'DARAJA B2B -> KCB 522522'
-      : statusInfo.mode === 'PAYHERO_BANK_01'
-      ? 'PAYHERO BANK 01 (KCB)'
       : 'KCB IBANK IPN BRIDGE';
 
   return (
@@ -549,6 +582,15 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
+            onClick={openKcbDebitDrawer}
+            className="inline-flex items-center gap-1 min-h-[36px] px-2.5 py-1.5 rounded-lg bg-[#0b1930] hover:bg-slate-800 text-white font-mono text-[10px] font-bold cursor-pointer"
+            title="Open slide-over drawer for transfers to configured KCB Debit Account"
+          >
+            <Landmark className="w-3 h-3 text-[#84bd00]" />
+            <span>KCB Debit Drawer{statusInfo.debitAccountMasked ? ` (${statusInfo.debitAccountMasked})` : ''}</span>
+          </button>
+          <button
+            type="button"
             onClick={handleAccountInquiry}
             disabled={inquiryState.loading}
             className="inline-flex items-center gap-1 min-h-[36px] px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 font-mono text-[10px] font-bold cursor-pointer disabled:opacity-60"
@@ -587,6 +629,9 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
           </button>
         </div>
       </div>
+
+      {/* Deriv Real / Demo Bridge Guard */}
+      <DerivAuthGuardBar contextLabel="KCB ↔ Deriv Real Account Bridge" />
 
       {/* Optional KCB iBank Account Inquiry Result Banner */}
       {inquiryState.checked && (
@@ -676,7 +721,7 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
               KCB iBank, Buni Open Banking &amp; Paybill {statusInfo.kcbPaybill} Endpoints
             </h4>
             <p className="text-[10px] text-slate-500">
-              Secrets stay on server (`KCB_CONSUMER_KEY`, `KCB_CONSUMER_SECRET`, `KCB_DEBIT_ACCOUNT`, `KCB_IBANK_ACCOUNT`). Supports KCB Buni, Daraja STK/B2B 522522, PayHero Bank 01, and IPN callbacks.
+              Secrets stay on server (`KCB_CONSUMER_KEY`, `KCB_CONSUMER_SECRET`, `KCB_DEBIT_ACCOUNT`, `KCB_IBANK_ACCOUNT`). Supports KCB Buni, Daraja STK/B2B 522522, and IPN callbacks.
             </p>
           </div>
         </div>
@@ -850,7 +895,7 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
               Max Real (${Math.floor(realAccount.balance)})
             </button>
           ) : (
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <div className="flex rounded-lg bg-slate-100 p-0.5 border border-slate-200 font-mono text-[10px]">
                 <button
                   type="button"
@@ -865,10 +910,10 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
                   type="button"
                   onClick={() => setTransferFundingSource('DERIV_REAL')}
                   className={`px-2 py-1 rounded-md cursor-pointer font-bold ${
-                    transferFundingSource === 'DERIV_REAL' ? 'bg-slate-800 text-white' : 'text-slate-600'
+                    transferFundingSource === 'DERIV_REAL' ? 'bg-[#0b1930] text-white' : 'text-slate-600'
                   }`}
                 >
-                  From Deriv Real
+                  From Deriv Real ({realAccount.loginId})
                 </button>
               </div>
               {transferFundingSource === 'DERIV_REAL' && (
@@ -1095,10 +1140,7 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
                   {action === 'DEPOSIT' ? (
                     <option value="daraja_stk">Daraja STK</option>
                   ) : (
-                    <>
-                      <option value="daraja_b2b">B2B 522522</option>
-                      <option value="payhero_bank">PayHero Bank 01</option>
-                    </>
+                    <option value="daraja_b2b">B2B 522522</option>
                   )}
                   <option value="bridge">KCB Bridge</option>
                 </select>
@@ -1144,130 +1186,13 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
         </div>
       </form>
 
-      {/* KCB iBank Ledger */}
-      <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs space-y-2.5">
-        <div className="flex items-center justify-between">
-          <span className="font-bold text-slate-900 text-xs">
-            KCB iBank Deposits, Withdrawals &amp; Money Transfers
-          </span>
-          <span className="text-[10px] font-mono text-slate-500">
-            {kcbHistory.length} record{kcbHistory.length === 1 ? '' : 's'}
-          </span>
-        </div>
-
-        {rowStatusFeedback && (
-          <div
-            className={`px-3 py-2 rounded-lg border font-mono text-[11px] ${
-              rowStatusFeedback.ok
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                : 'bg-amber-50 border-amber-200 text-amber-900'
-            }`}
-          >
-            {rowStatusFeedback.text}
-          </div>
-        )}
-
-        {kcbHistory.length === 0 ? (
-          <div className="p-4 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 text-center font-mono text-[11px] text-slate-500">
-            No KCB iBank transactions submitted yet. Choose Deposit, Withdraw, or Money Transfer above.
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {kcbHistory.map((item) => {
-              const isDep = item.type === 'DEPOSIT' || item.kcbAction === 'DEPOSIT';
-              const isWth = item.kcbAction === 'WITHDRAWAL';
-              const isConfirmed = item.status === 'COMPLETED';
-              const isRejected = item.status === 'REJECTED';
-              const remoteRef = item.conversationId || item.reference;
-              return (
-                <div
-                  key={item.id}
-                  className={`p-3 rounded-xl border font-mono text-[11px] space-y-2 ${
-                    isConfirmed
-                      ? 'bg-emerald-50/50 border-emerald-200'
-                      : isRejected
-                      ? 'bg-rose-50/40 border-rose-200'
-                      : 'bg-amber-50/70 border-amber-300'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                            isDep
-                              ? 'bg-emerald-600 text-white'
-                              : isWth
-                              ? 'bg-rose-600 text-white'
-                              : 'bg-[#004d25] text-[#84bd00]'
-                          }`}
-                        >
-                          {isDep ? 'KCB IBANK DEPOSIT' : isWth ? 'KCB IBANK WITHDRAWAL' : 'KCB IBANK TRANSFER'}
-                        </span>
-                        <span className="font-bold text-slate-900">${item.amount.toFixed(2)} USD</span>
-                        <span className="text-slate-500">Ref: {item.mpesaReceipt || item.reference}</span>
-                      </div>
-                      <span className="text-[10px] text-slate-600 block mt-0.5">
-                        {item.safaricomConfirmationText || item.note}
-                      </span>
-                    </div>
-
-                    <div className="shrink-0">
-                      {isConfirmed ? (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold text-[10px]">
-                          <CheckCircle2 className="w-3 h-3" />
-                          <span>Confirmed</span>
-                        </span>
-                      ) : isRejected ? (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200 font-bold text-[10px]">
-                          <XCircle className="w-3 h-3" />
-                          <span>Failed</span>
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-bold text-[10px]">
-                          <Clock className="w-3 h-3" />
-                          <span>Pending KCB</span>
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {!isConfirmed && !isRejected && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-amber-200/80">
-                      <span className="text-[10px] text-amber-900">
-                        Awaiting KCB iBank confirmation for {item.kcbAccountNumber || item.destinationOrSource}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={verifyingTxId === item.id}
-                          onClick={() => handleVerifyStatus(item.id, remoteRef)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#004d25] hover:bg-[#006633] text-white text-[10px] font-bold cursor-pointer disabled:opacity-60"
-                        >
-                          <RefreshCw
-                            className={`w-3 h-3 text-[#84bd00] ${verifyingTxId === item.id ? 'animate-spin' : ''}`}
-                          />
-                          <span>{verifyingTxId === item.id ? 'Checking...' : 'Verify Status'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRowStatusFeedback(null);
-                            cancelPendingWithdrawal(item.id);
-                          }}
-                          className="px-2.5 py-1 rounded-lg bg-white hover:bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-bold cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+      {/* Real-Time KCB-to-Deriv Status Tracker (Progress Bar & Lifecycle Events) */}
+      <KcbTransferTracker
+        defaultFilter="ALL"
+        onStatusFeedback={() => {
+          loadKcbStatus();
+        }}
+      />
 
       {/* KCB Buni IPN Webhook Listener & Recent Notifications */}
       <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs space-y-2.5">
@@ -1280,16 +1205,41 @@ export const KcbTransferPanel: React.FC<KcbTransferPanelProps> = ({ initialActio
               Accepts KCB Buni IPN &amp; Paybill {statusInfo.kcbPaybill} webhooks (Signature HMAC-SHA256 hex/base64 or Bearer/API-Key when secret is set) and replies &#123;statusCode: &quot;0&quot;, statusMessage: &quot;Success&quot;&#125;.
             </span>
           </div>
-          <button
-            type="button"
-            onClick={loadKcbIpnFeed}
-            disabled={isLoadingIpn}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-mono text-[10px] font-bold cursor-pointer disabled:opacity-60"
-          >
-            <RefreshCw className={`w-3 h-3 ${isLoadingIpn ? 'animate-spin' : ''}`} />
-            <span>Refresh IPN</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleVerifyKcbIpn}
+              disabled={ipnVerifyState.loading}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#004d25] hover:bg-[#006633] text-white font-mono text-[10px] font-bold cursor-pointer disabled:opacity-60"
+            >
+              <ShieldCheck className={`w-3 h-3 text-[#84bd00] ${ipnVerifyState.loading ? 'animate-pulse' : ''}`} />
+              <span>{ipnVerifyState.loading ? 'Verifying...' : 'Verify KCB IPN'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={loadKcbIpnFeed}
+              disabled={isLoadingIpn}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-mono text-[10px] font-bold cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3 h-3 ${isLoadingIpn ? 'animate-spin' : ''}`} />
+              <span>Refresh IPN</span>
+            </button>
+          </div>
         </div>
+
+        {ipnVerifyState.checked && ipnVerifyState.summary && (
+          <div
+            className={`p-2.5 rounded-lg border font-mono text-[10px] leading-relaxed ${
+              ipnVerifyState.ok && ipnVerifyState.publicReachable
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                : ipnVerifyState.ok
+                ? 'bg-amber-50 border-amber-200 text-amber-950'
+                : 'bg-rose-50 border-rose-200 text-rose-900'
+            }`}
+          >
+            {ipnVerifyState.summary}
+          </div>
+        )}
 
         {ipnFeed.length === 0 ? (
           <div className="p-3 rounded-lg border border-dashed border-slate-200 bg-slate-50/70 font-mono text-[10px] text-slate-500">

@@ -26,9 +26,12 @@ import {
   ArrowRightLeft,
   Fingerprint,
   Lock,
+  Landmark,
+  LogIn,
 } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton';
 import { useBiometric } from '../context/BiometricContext';
+import { useAuth } from '../context/AuthContext';
 
 export const Header: React.FC<{
   onOpenAlerts: () => void;
@@ -48,11 +51,13 @@ export const Header: React.FC<{
     botStrategy,
     isAutoTradeActive,
     openCashier,
+    openKcbDebitDrawer,
     switchAccountMode,
     disconnectDerivToken,
     safaricomPhone,
   } = useTrading();
   const { status: bioStatus, setIsSecurityModalOpen, lockNow } = useBiometric();
+  const { user, loading: authLoading, signInWithGoogle, signOutUser } = useAuth();
 
   const [isAccountDropdownOpen, setIsAccountDropdownOpen] = useState(false);
   const [accountTab, setAccountTab] = useState<'REAL' | 'DEMO'>(account.isReal ? 'REAL' : 'DEMO');
@@ -179,8 +184,18 @@ export const Header: React.FC<{
           {/* Desktop quick cashier & standalone money transfer shortcuts */}
           <button
             type="button"
-            onClick={() => openCashier('payhero')}
-            title="Independent Money Transfers (PayHero, KCB App, M-Pesa — No Deriv Required)"
+            onClick={openKcbDebitDrawer}
+            title="Transfer to Configured KCB Debit Account via KCB Buni Keys"
+            className="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#004d25] hover:bg-[#006633] text-white border border-[#003b1c] font-semibold text-xs transition-colors cursor-pointer whitespace-nowrap shadow-xs"
+          >
+            <Landmark className="w-3.5 h-3.5 text-[#84bd00]" />
+            <span>KCB Debit</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openCashier('kcb')}
+            title="Independent Money Transfers (KCB App, M-Pesa — No Deriv Required)"
             className="hidden lg:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold text-xs transition-colors cursor-pointer whitespace-nowrap"
           >
             <ArrowRightLeft className="w-3.5 h-3.5" />
@@ -189,11 +204,11 @@ export const Header: React.FC<{
 
           <button
             type="button"
-            onClick={() => openCashier('deposit')}
+            onClick={() => openCashier('deriv_mpesa')}
             className="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-semibold text-xs transition-colors cursor-pointer whitespace-nowrap"
           >
             <Wallet className="w-3.5 h-3.5" />
-            <span>Cashier</span>
+            <span>Deriv M-Pesa</span>
           </button>
 
           <button
@@ -237,6 +252,39 @@ export const Header: React.FC<{
           <div className="hidden sm:block">
             <PWAInstallButton />
           </div>
+
+          {!authLoading &&
+            (user ? (
+              <div className="hidden sm:flex items-center gap-1.5 pl-1">
+                <span
+                  title={user.email || user.displayName || 'Signed in'}
+                  className="max-w-[140px] truncate text-[11px] font-medium text-slate-600 bg-slate-100 px-2.5 py-1.5 rounded-lg border border-slate-200"
+                >
+                  {user.displayName || user.email}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void signOutUser();
+                  }}
+                  title="Sign out of Google account"
+                  className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-slate-100 transition-colors cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  void signInWithGoogle();
+                }}
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold text-xs transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign in</span>
+              </button>
+            ))}
 
           {/* Deriv Account Balance Trigger (Matches Screenshot Exact Design) */}
           <button
@@ -398,12 +446,12 @@ export const Header: React.FC<{
                     type="button"
                     onClick={() => {
                       setIsAccountDropdownOpen(false);
-                      openCashier('dcash');
+                      openCashier('kcb');
                     }}
-                    className="py-2 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-mono font-bold text-[10px] flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                    className="py-2 px-2 rounded-lg bg-[#004d25] hover:bg-[#006633] text-white font-mono font-bold text-[10px] flex items-center justify-center gap-1 cursor-pointer transition-colors"
                   >
-                    <Wallet className="w-3 h-3" />
-                    <span>D Cash Real</span>
+                    <Landmark className="w-3 h-3 text-[#84bd00]" />
+                    <span>KCB App</span>
                   </button>
                 </div>
               </div>
@@ -493,11 +541,11 @@ export const Header: React.FC<{
 
         <button
           type="button"
-          onClick={() => openCashier('deposit')}
+          onClick={() => openCashier('deriv_mpesa')}
           className="min-h-[36px] flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold text-emerald-300 hover:bg-[#132542] hover:text-emerald-200 whitespace-nowrap shrink-0 cursor-pointer ml-auto"
         >
           <Wallet className="w-3.5 h-3.5" />
-          <span>Cashier (M-Pesa)</span>
+          <span>Deriv M-Pesa Cashier</span>
         </button>
       </nav>
 
@@ -575,7 +623,24 @@ export const Header: React.FC<{
                   type="button"
                   onClick={() => {
                     setIsMenuOpen(false);
-                    openCashier('payhero');
+                    openKcbDebitDrawer();
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl bg-[#004d25] hover:bg-[#006633] text-white font-semibold text-xs cursor-pointer"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Landmark className="w-4 h-4 text-[#84bd00]" />
+                    <span>Transfer to KCB Debit Account</span>
+                  </span>
+                  <span className="font-mono text-[10px] bg-[#0b1930] text-[#84bd00] px-1.5 py-0.5 rounded border border-white/15">
+                    Buni API
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMenuOpen(false);
+                    openCashier('kcb');
                   }}
                   className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-semibold text-xs cursor-pointer"
                 >
@@ -584,7 +649,7 @@ export const Header: React.FC<{
                     <span>Money Transfer (No Deriv Needed)</span>
                   </span>
                   <span className="font-mono text-[10px] bg-white px-1.5 py-0.5 rounded border border-indigo-200">
-                    KCB · PayHero
+                    KCB · M-Pesa
                   </span>
                 </button>
 
@@ -592,13 +657,13 @@ export const Header: React.FC<{
                   type="button"
                   onClick={() => {
                     setIsMenuOpen(false);
-                    openCashier('deposit');
+                    openCashier('deriv_mpesa');
                   }}
                   className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold text-xs cursor-pointer"
                 >
                   <span className="flex items-center gap-2.5">
                     <Wallet className="w-4 h-4 text-emerald-600" />
-                    <span>Deposit / Withdraw (M-Pesa)</span>
+                    <span>Deriv M-Pesa Cashier</span>
                   </span>
                   <span className="font-mono text-[10px] bg-white px-1.5 py-0.5 rounded border border-emerald-200">
                     {safaricomPhone}
@@ -616,6 +681,35 @@ export const Header: React.FC<{
                   <KeyRound className="w-4 h-4 text-slate-500" />
                   <span>Connect Deriv API Token</span>
                 </button>
+
+                {!authLoading &&
+                  (user ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMenuOpen(false);
+                        void signOutUser();
+                      }}
+                      className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-3 truncate">
+                        <LogOut className="w-4 h-4 text-rose-500 shrink-0" />
+                        <span className="truncate">Sign out ({user.email || user.displayName})</span>
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMenuOpen(false);
+                        void signInWithGoogle();
+                      }}
+                      className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-900 bg-slate-100 hover:bg-slate-200 cursor-pointer"
+                    >
+                      <LogIn className="w-4 h-4 text-slate-700" />
+                      <span>Sign in with Google</span>
+                    </button>
+                  ))}
 
                 <button
                   type="button"

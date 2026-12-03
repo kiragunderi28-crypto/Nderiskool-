@@ -21,18 +21,12 @@ export interface DarajaMpesaApiRecord {
     | 'B2C_WITHDRAWAL'
     | 'B2B_TRANSFER'
     | 'C2B_DEPOSIT'
-    | 'VALTEX_DEPOSIT'
-    | 'VALTEX_WITHDRAWAL'
-    | 'PAYHERO_DEPOSIT'
-    | 'PAYHERO_WITHDRAWAL'
-    | 'PAYHERO_TRANSFER'
     | 'KCB_DEPOSIT'
     | 'KCB_WITHDRAWAL'
     | 'KCB_TRANSFER';
   environment?: 'sandbox' | 'production';
   phone: string;
   recipientPhone?: string;
-  valtexAccountId?: string;
   usdAmount: number;
   kesAmount: number;
   loginId?: string;
@@ -74,8 +68,6 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
     safaricomPhone,
     cancelPendingWithdrawal,
     confirmMpesaTransaction,
-    verifyValtexTransactionStatus,
-    verifyPayHeroTransactionStatus,
     verifyKcbTransferStatus,
     p2pAutoRefreshEnabled,
     setP2pAutoRefreshEnabled,
@@ -152,6 +144,7 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
     const byKey = new Map<string, {
       id: string;
       localTxId?: string;
+      conversationId?: string;
       type: 'DEPOSIT' | 'WITHDRAWAL';
       timestamp: number;
       method: string;
@@ -174,13 +167,11 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
       const isMpesa =
         tx.method === 'MPESA' ||
         tx.method === 'DERIV_P2P' ||
-        tx.method === 'D_CASH' ||
-        tx.method === 'VALTEX' ||
-        tx.method === 'PAYHERO' ||
         tx.method === 'KCB_BANK';
       byKey.set(key, {
         id: tx.id,
         localTxId: tx.id,
+        conversationId: tx.conversationId || tx.reference || tx.id,
         type: tx.type,
         timestamp: tx.timestamp,
         method: tx.method,
@@ -201,15 +192,10 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
 
     for (const rec of apiRecords) {
       const existing = byKey.get(rec.id);
-      const isValtexRec = rec.type === 'VALTEX_DEPOSIT' || rec.type === 'VALTEX_WITHDRAWAL';
-      const isPayHeroRec =
-        rec.type === 'PAYHERO_DEPOSIT' || rec.type === 'PAYHERO_WITHDRAWAL' || rec.type === 'PAYHERO_TRANSFER';
       const isKcbRec = rec.type === 'KCB_DEPOSIT' || rec.type === 'KCB_WITHDRAWAL' || rec.type === 'KCB_TRANSFER';
       const mappedType =
         rec.type === 'STK_DEPOSIT' ||
         rec.type === 'C2B_DEPOSIT' ||
-        rec.type === 'VALTEX_DEPOSIT' ||
-        rec.type === 'PAYHERO_DEPOSIT' ||
         rec.type === 'KCB_DEPOSIT'
           ? 'DEPOSIT'
           : 'WITHDRAWAL';
@@ -219,6 +205,7 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
           existing.status = mappedStatus;
           existing.rawStatus = rec.status;
         }
+        existing.conversationId = rec.id;
         if (rec.mpesaReceipt) existing.reference = rec.mpesaReceipt;
         if (rec.safaricomConfirmationText) existing.safaricomConfirmationText = rec.safaricomConfirmationText;
         if (rec.resultDesc && existing.rawStatus !== 'COMPLETED') {
@@ -231,9 +218,10 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
       } else {
         byKey.set(rec.id, {
           id: rec.id,
+          conversationId: rec.id,
           type: mappedType,
           timestamp: rec.createdAt,
-          method: isKcbRec ? 'KCB_BANK' : isPayHeroRec ? 'PAYHERO' : isValtexRec ? 'VALTEX' : 'MPESA',
+          method: isKcbRec ? 'KCB_BANK' : 'MPESA',
           methodName:
             rec.type === 'KCB_DEPOSIT'
               ? 'KCB iBank Deposit'
@@ -241,16 +229,6 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
               ? 'KCB iBank Withdrawal'
               : rec.type === 'KCB_TRANSFER'
               ? 'KCB iBank Real Money Transfer'
-              : rec.type === 'PAYHERO_DEPOSIT'
-              ? 'PayHero STK Deposit'
-              : rec.type === 'PAYHERO_TRANSFER'
-              ? 'PayHero Money Transfer'
-              : rec.type === 'PAYHERO_WITHDRAWAL'
-              ? 'PayHero Withdrawal'
-              : rec.type === 'VALTEX_DEPOSIT'
-              ? 'Valtex App Deposit'
-              : rec.type === 'VALTEX_WITHDRAWAL'
-              ? 'Valtex App Withdrawal'
               : rec.type === 'STK_DEPOSIT'
               ? 'Safaricom M-Pesa STK'
               : rec.type === 'C2B_DEPOSIT'
@@ -282,9 +260,6 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
         mpesaOnly &&
         row.method !== 'MPESA' &&
         row.method !== 'DERIV_P2P' &&
-        row.method !== 'D_CASH' &&
-        row.method !== 'VALTEX' &&
-        row.method !== 'PAYHERO' &&
         row.method !== 'KCB_BANK'
       ) {
         return false;
@@ -301,9 +276,6 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
           (r) =>
             r.method === 'MPESA' ||
             r.method === 'DERIV_P2P' ||
-            r.method === 'D_CASH' ||
-            r.method === 'VALTEX' ||
-            r.method === 'PAYHERO' ||
             r.method === 'KCB_BANK'
         )
       : mergedRows;
@@ -318,7 +290,7 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
   const handleCopy = (ref: string, id: string) => {
     navigator.clipboard?.writeText(ref);
     setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 1800);
+    setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1800);
   };
 
   const handleVerifySubmit = (localTxId: string) => {
@@ -599,7 +571,9 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
                                 type="button"
                                 onClick={async () => {
                                   setVerifyError(null);
-                                  const res = await verifyKcbTransferStatus(row.reference || row.localTxId!);
+                                  const res = await verifyKcbTransferStatus(
+                                    row.conversationId || row.reference || row.localTxId!
+                                  );
                                   await fetchApiTransactions();
                                   if (!res.ok) {
                                     setVerifyError(res.message);
@@ -608,36 +582,6 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
                                 className="px-2 py-1 rounded bg-[#004d25] hover:bg-[#006633] text-white text-[10px] font-bold cursor-pointer"
                               >
                                 Verify KCB
-                              </button>
-                            ) : row.method === 'PAYHERO' ? (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  setVerifyError(null);
-                                  const res = await verifyPayHeroTransactionStatus(row.reference || row.localTxId!);
-                                  await fetchApiTransactions();
-                                  if (!res.ok) {
-                                    setVerifyError(res.message);
-                                  }
-                                }}
-                                className="px-2 py-1 rounded bg-indigo-950 hover:bg-indigo-900 text-white text-[10px] font-bold cursor-pointer"
-                              >
-                                Verify PayHero
-                              </button>
-                            ) : row.method === 'VALTEX' ? (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  setVerifyError(null);
-                                  const res = await verifyValtexTransactionStatus(row.reference || row.localTxId!);
-                                  await fetchApiTransactions();
-                                  if (!res.ok) {
-                                    setVerifyError(res.message);
-                                  }
-                                }}
-                                className="px-2 py-1 rounded bg-[#0b1930] hover:bg-slate-800 text-white text-[10px] font-bold cursor-pointer"
-                              >
-                                Verify Valtex
                               </button>
                             ) : row.method === 'MPESA' ? (
                               <button
@@ -648,7 +592,9 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
                                     const res = await fetch('/api/mpesa/transaction-status', {
                                       method: 'POST',
                                       headers: { 'Content-Type': 'application/json' },
-                                      body: JSON.stringify({ transactionId: row.reference || row.id }),
+                                      body: JSON.stringify({
+                                        transactionId: row.conversationId || row.reference || row.id,
+                                      }),
                                     });
                                     const d = await res.json().catch(() => ({}));
                                     await refreshP2pTransactions(false);
@@ -684,9 +630,6 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
                             )}
                             {(row.type === 'WITHDRAWAL' ||
                               row.method === 'DERIV_P2P' ||
-                              row.method === 'D_CASH' ||
-                              row.method === 'VALTEX' ||
-                              row.method === 'PAYHERO' ||
                               row.method === 'KCB_BANK') && (
                               <button
                                 type="button"
@@ -710,7 +653,7 @@ export const MpesaTransactionHistory: React.FC<MpesaTransactionHistoryProps> = (
 
                     {/* Expandable Receipt Confirmation Row for External Escrow Items */}
                     {verifyTargetId === row.localTxId &&
-                      (row.method === 'DERIV_P2P' || row.method === 'D_CASH') && (
+                      row.method === 'DERIV_P2P' && (
                       <tr className="bg-amber-50/70">
                         <td colSpan={7} className="px-3 py-2.5">
                           <div className="flex flex-wrap items-center gap-2">

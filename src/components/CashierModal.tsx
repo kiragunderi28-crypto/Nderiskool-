@@ -3,14 +3,15 @@ import { useTrading } from '../context/TradingContext';
 import { useBiometric } from '../context/BiometricContext';
 import { CashierMethod } from '../types/trading';
 import { KES_PER_USD_RATE, normalizeKenyanPhone, usdToKes } from '../utils/mpesa';
+import { derivWsService } from '../services/derivWs';
+import { DerivAuthGuardBar } from './DerivAuthGuardBar';
 import { MpesaTransactionHistory } from './MpesaTransactionHistory';
 import { Dp2pMpesaPanel } from './Dp2pMpesaPanel';
-import { DCashPanel } from './DCashPanel';
-import { ValtexPanel } from './ValtexPanel';
-import { PayHeroPanel } from './PayHeroPanel';
 import { KcbTransferPanel } from './KcbTransferPanel';
+import { DerivMpesaCashierPanel } from './DerivMpesaCashierPanel';
 import { CashierDiagnosticLogs } from './CashierDiagnosticLogs';
 import { PendingCashierTracker } from './PendingCashierTracker';
+import { KcbTransferTracker } from './KcbTransferTracker';
 import {
   X,
   Wallet,
@@ -57,12 +58,15 @@ export const CashierModal: React.FC = () => {
     updateSafaricomPhone,
     depositFunds,
     withdrawFunds,
+    withdrawViaDerivPaymentAgent,
+    createKcbDirectTransfer,
     syncMpesaBalance,
     cashierTransactions,
     clientDiagnosticLogs,
     switchAccountMode,
     syncDerivRealBalance,
     transferBetweenDerivAccounts,
+    openKcbDebitDrawer,
   } = useTrading();
   const { requireStepUpAuth } = useBiometric();
 
@@ -79,6 +83,30 @@ export const CashierModal: React.FC = () => {
   const [depositCashierUrl, setDepositCashierUrl] = useState<string | null>(null);
   const [isSyncingDerivBalance, setIsSyncingDerivBalance] = useState<boolean>(false);
 
+  // Payment Agents & Official Deriv Cashier URLs
+  const [paymentAgents, setPaymentAgents] = useState<
+    Array<{
+      loginId: string;
+      name: string;
+      minWithdrawal: number;
+      maxWithdrawal: number;
+      withdrawalCommission: number;
+      depositCommission: number;
+      telephone: string;
+      url: string;
+      summary: string;
+      isLiveAgent: boolean;
+    }>
+  >([]);
+  const [isLoadingAgents, setIsLoadingAgents] = useState<boolean>(false);
+  const [selectedDepositAgentId, setSelectedDepositAgentId] = useState<string>('');
+  const [selectedWithdrawAgentId, setSelectedWithdrawAgentId] = useState<string>('');
+  const [withdrawVerificationCode, setWithdrawVerificationCode] = useState<string>('');
+  const [withdrawAgentPhone, setWithdrawAgentPhone] = useState<string>(safaricomPhone);
+  const [officialDepositUrl, setOfficialDepositUrl] = useState<string | null>(null);
+  const [officialWithdrawUrl, setOfficialWithdrawUrl] = useState<string | null>(null);
+  const [isFetchingOfficialUrl, setIsFetchingOfficialUrl] = useState<boolean>(false);
+
   // Withdrawal state (external payouts)
   const [withdrawMethod, setWithdrawMethod] = useState<CashierMethod>('MPESA');
   const [withdrawAmount, setWithdrawAmount] = useState<number>(50);
@@ -89,7 +117,12 @@ export const CashierModal: React.FC = () => {
   const [withdrawErrorMsg, setWithdrawErrorMsg] = useState<string | null>(null);
   const [withdrawCashierUrl, setWithdrawCashierUrl] = useState<string | null>(null);
 
-  // Dedicated Deriv Transfer state (Terminal/Demo <-> Deriv Real CR & WS/API routing)
+  // Dedicated Deriv Transfer state (CR/MT5 internal + M-Pesa B2C + KCB iBank)
+  const [transferRail, setTransferRail] = useState<'DERIV_INTERNAL' | 'MPESA_B2C' | 'KCB_IBANK'>('DERIV_INTERNAL');
+  const [transferMpesaPhone, setTransferMpesaPhone] = useState<string>(safaricomPhone);
+  const [transferKcbRail, setTransferKcbRail] = useState<'kcb_account' | 'paybill_522522' | 'kcb_vooma' | 'pesalink'>('kcb_account');
+  const [transferKcbAccount, setTransferKcbAccount] = useState<string>('');
+  const [transferKcbName, setTransferKcbName] = useState<string>('');
   const [transferTargetId, setTransferTargetId] = useState<string>(realAccount.loginId);
   const [realTransferToId, setRealTransferToId] = useState<string>(() => {
     const alt = realAccount.accountList?.find(
@@ -133,9 +166,6 @@ export const CashierModal: React.FC = () => {
     rejectedCount?: number;
     creditedUsd?: number;
   } | null>(null);
-  const [payheroInitialAction, setPayheroInitialAction] = useState<'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER' | undefined>(
-    undefined
-  );
   const [kcbInitialAction, setKcbInitialAction] = useState<'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER' | undefined>(
     undefined
   );
@@ -156,10 +186,34 @@ export const CashierModal: React.FC = () => {
   useEffect(() => {
     setSafaricomDraft(safaricomPhone);
     setMpesaPhone(safaricomPhone);
+    setTransferMpesaPhone((prev) => (normalizeKenyanPhone(prev).valid ? prev : safaricomPhone));
+    setWithdrawAgentPhone((prev) => (normalizeKenyanPhone(prev).valid ? prev : safaricomPhone));
     if (withdrawMethod === 'MPESA') {
-      setWithdrawDestination(safaricomPhone);
+      setWithdrawDestination((prev) => (normalizeKenyanPhone(prev).valid ? prev : safaricomPhone));
     }
   }, [safaricomPhone, withdrawMethod]);
+
+  const loadPaymentAgents = React.useCallback(async () => {
+    setIsLoadingAgents(true);
+    try {
+      const res = await derivWsService.fetchKenyanPaymentAgents();
+      setPaymentAgents(res.agents);
+      if (res.agents.length > 0) {
+        setSelectedDepositAgentId((prev) => prev || res.agents[0].loginId);
+        setSelectedWithdrawAgentId((prev) => prev || res.agents[0].loginId);
+      }
+    } catch {
+      // keep existing list
+    } finally {
+      setIsLoadingAgents(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isCashierOpen && paymentAgents.length === 0) {
+      void loadPaymentAgents();
+    }
+  }, [isCashierOpen, paymentAgents.length, loadPaymentAgents]);
 
   // Immediately upgrade the withdrawal confirmation banner when SSE / fast poll resolves PENDING -> COMPLETED/REJECTED
   useEffect(() => {
@@ -190,15 +244,11 @@ export const CashierModal: React.FC = () => {
   const getMethodName = (method: CashierMethod): string => {
     switch (method) {
       case 'DERIV_REAL_ACCOUNT':
-        return 'Deriv Real Account (Direct)';
+        return 'Deriv Official Cashier (Direct)';
+      case 'DERIV_PAYMENT_AGENT':
+        return 'Deriv Payment Agent (Kenya)';
       case 'MPESA':
         return 'SafariCom M-Pesa Express';
-      case 'D_CASH':
-        return 'D Cash App (Deriv Payment Agent)';
-      case 'VALTEX':
-        return 'Valtex App Deposits & Withdrawals';
-      case 'PAYHERO':
-        return 'PayHero Kenya Gateway';
       case 'KCB_BANK':
         return 'KCB Bank App Direct Transfer';
       case 'AIRTEL_MONEY':
@@ -219,6 +269,32 @@ export const CashierModal: React.FC = () => {
         return 'Deriv Virtual Instant Refill';
       default:
         return 'Deriv Cashier Payment';
+    }
+  };
+
+  const handleFetchOfficialCashier = async (action: 'deposit' | 'withdraw') => {
+    setIsFetchingOfficialUrl(true);
+    try {
+      const res = await derivWsService.getCashierUrl(action);
+      if (action === 'deposit') {
+        setOfficialDepositUrl(res.url);
+        setDepositCashierUrl(res.url);
+        if (res.error) {
+          setDepositErrorMsg(res.error);
+        } else {
+          setDepositSuccessMsg(`Live Deriv Official Cashier deposit link ready for ${realAccount.loginId}.`);
+        }
+      } else {
+        setOfficialWithdrawUrl(res.url);
+        setWithdrawCashierUrl(res.url);
+        if (res.error) {
+          setWithdrawErrorMsg(res.error);
+        } else {
+          setWithdrawSuccessMsg(`Live Deriv Official Cashier withdrawal link ready for ${realAccount.loginId}.`);
+        }
+      }
+    } finally {
+      setIsFetchingOfficialUrl(false);
     }
   };
 
@@ -245,7 +321,11 @@ export const CashierModal: React.FC = () => {
       updateSafaricomPhone(parsed.local);
     }
 
-    const methodName = getMethodName(depositMethod);
+    const chosenDepositAgent = paymentAgents.find((a) => a.loginId === selectedDepositAgentId);
+    const methodName =
+      depositMethod === 'DERIV_PAYMENT_AGENT' && chosenDepositAgent
+        ? `Deriv Payment Agent (${chosenDepositAgent.name})`
+        : getMethodName(depositMethod);
     const sourceDetails =
       depositMethod === 'MPESA'
         ? normalizeKenyanPhone(mpesaPhone).local
@@ -253,9 +333,15 @@ export const CashierModal: React.FC = () => {
         ? `USDT ${cryptoNetwork} Deposit`
         : depositMethod === 'CARD_VISA_MC'
         ? `Card ${cardNumber}`
+        : depositMethod === 'DERIV_PAYMENT_AGENT'
+        ? chosenDepositAgent
+          ? `${chosenDepositAgent.name} (${chosenDepositAgent.loginId})`
+          : 'Kenya Deriv Payment Agent'
+        : depositMethod === 'DERIV_REAL_ACCOUNT'
+        ? `Deriv Official Cashier (${realAccount.loginId})`
         : 'Instant Deriv Gateway';
 
-    await new Promise((res) => setTimeout(res, 750));
+    await new Promise((res) => setTimeout(res, 550));
 
     const result = await depositFunds({
       amount: depositAmount,
@@ -298,6 +384,98 @@ export const CashierModal: React.FC = () => {
     if (transferAmount <= 0 || transferAmount < 10) {
       setTransferErrorMsg('Minimum Deriv transfer amount is $10.00 USD.');
       setIsTransferLoading(false);
+      return;
+    }
+
+    if (transferRail === 'MPESA_B2C') {
+      const parsed = normalizeKenyanPhone(transferMpesaPhone);
+      if (!parsed.valid) {
+        setTransferErrorMsg('Enter a valid Safaricom M-Pesa recipient phone number (e.g. 0793950512 or 0728424076).');
+        setIsTransferLoading(false);
+        return;
+      }
+      if (transferAmount > realAccount.balance) {
+        setTransferErrorMsg(
+          `Cannot transfer more than available Deriv Real (${realAccount.loginId}) balance ($${realAccount.balance.toFixed(2)}).`
+        );
+        setIsTransferLoading(false);
+        return;
+      }
+      const approved = await requireStepUpAuth(
+        'Authorize Deriv Real -> M-Pesa Transfer',
+        `$${transferAmount.toFixed(2)} USD (KES ${usdToKes(transferAmount).toLocaleString()}) -> ${parsed.formatted}`
+      );
+      if (!approved) {
+        setTransferErrorMsg('Biometric confirmation cancelled. Deriv -> M-Pesa transfer was not executed.');
+        setIsTransferLoading(false);
+        return;
+      }
+      updateSafaricomPhone(parsed.local);
+      const res = await withdrawFunds({
+        amount: transferAmount,
+        method: 'MPESA',
+        methodName: 'Deriv Transfer -> Safaricom M-Pesa (B2C)',
+        destinationDetails: parsed.local,
+        withdrawalDirection: 'FROM_REAL',
+      });
+      setIsTransferLoading(false);
+      if (res.cashierUrl) setTransferCashierUrl(res.cashierUrl);
+      if (res.success) {
+        setTransferSuccessMsg(res.message);
+      } else {
+        setTransferErrorMsg(res.message);
+      }
+      return;
+    }
+
+    if (transferRail === 'KCB_IBANK') {
+      const cleanedAcct = transferKcbAccount.trim().replace(/\s+/g, '');
+      const parsedPhone = normalizeKenyanPhone(transferMpesaPhone);
+      if (transferKcbRail === 'kcb_vooma' && !parsedPhone.valid) {
+        setTransferErrorMsg('Enter a valid Kenyan mobile number registered on KCB Vooma.');
+        setIsTransferLoading(false);
+        return;
+      }
+      if (transferKcbRail !== 'kcb_vooma' && !/^[A-Za-z0-9-]{6,20}$/.test(cleanedAcct)) {
+        setTransferErrorMsg('Enter a valid KCB iBank account number (6-20 characters).');
+        setIsTransferLoading(false);
+        return;
+      }
+      if (transferAmount > realAccount.balance) {
+        setTransferErrorMsg(
+          `Cannot transfer more than available Deriv Real (${realAccount.loginId}) balance ($${realAccount.balance.toFixed(2)}).`
+        );
+        setIsTransferLoading(false);
+        return;
+      }
+      const kesAmt = usdToKes(transferAmount);
+      const approved = await requireStepUpAuth(
+        'Authorize Deriv Real -> KCB iBank Transfer',
+        `$${transferAmount.toFixed(2)} USD (KES ${kesAmt.toLocaleString()}) -> ${
+          transferKcbRail === 'kcb_vooma' ? parsedPhone.formatted : `KCB ${cleanedAcct}`
+        }`
+      );
+      if (!approved) {
+        setTransferErrorMsg('Biometric confirmation cancelled. Deriv -> KCB transfer was not executed.');
+        setIsTransferLoading(false);
+        return;
+      }
+      const res = await createKcbDirectTransfer({
+        action: 'TRANSFER',
+        kcbRail: transferKcbRail,
+        usdAmount: transferAmount,
+        kesAmount: kesAmt,
+        accountNumber: transferKcbRail === 'kcb_vooma' ? parsedPhone.local : cleanedAcct,
+        accountName: transferKcbName.trim() || undefined,
+        phone: parsedPhone.valid ? parsedPhone.local : undefined,
+        fundingSource: 'DERIV_REAL',
+      });
+      setIsTransferLoading(false);
+      if (res.success) {
+        setTransferSuccessMsg(res.message);
+      } else {
+        setTransferErrorMsg(res.message);
+      }
       return;
     }
 
@@ -410,6 +588,44 @@ export const CashierModal: React.FC = () => {
       updateSafaricomPhone(parsed.local);
     }
 
+    if (withdrawMethod === 'DERIV_PAYMENT_AGENT') {
+      const chosenAgent = paymentAgents.find((a) => a.loginId === selectedWithdrawAgentId);
+      if (!chosenAgent) {
+        setWithdrawErrorMsg('Select an authorized Kenya Deriv Payment Agent from the list.');
+        setIsWithdrawLoading(false);
+        return;
+      }
+      const approved = await requireStepUpAuth(
+        'Authorize Deriv Payment Agent Withdrawal',
+        `$${withdrawAmount.toFixed(2)} USD via ${chosenAgent.name} (${chosenAgent.loginId})`
+      );
+      if (!approved) {
+        setIsWithdrawLoading(false);
+        setWithdrawErrorMsg('Biometric confirmation cancelled. Payment Agent withdrawal was not executed.');
+        return;
+      }
+      const parsedPhone = normalizeKenyanPhone(withdrawAgentPhone);
+      const paRes = await withdrawViaDerivPaymentAgent({
+        paymentagentLoginid: chosenAgent.loginId,
+        paymentagentName: chosenAgent.name,
+        amount: withdrawAmount,
+        currency: realAccount.currency || 'USD',
+        verificationCode: withdrawVerificationCode.trim(),
+        recipientPhone: parsedPhone.valid ? parsedPhone.local : undefined,
+        description: `Deriv Payment Agent payout (${parsedPhone.valid ? parsedPhone.local : chosenAgent.name})`,
+      });
+      setIsWithdrawLoading(false);
+      if (paRes.cashierUrl) {
+        setWithdrawCashierUrl(paRes.cashierUrl);
+      }
+      if (paRes.success) {
+        setWithdrawSuccessMsg(paRes.message);
+      } else {
+        setWithdrawErrorMsg(paRes.message);
+      }
+      return;
+    }
+
     const approved = await requireStepUpAuth(
       'Authorize Withdrawal',
       `$${withdrawAmount.toFixed(2)} USD via ${getMethodName(withdrawMethod)}`
@@ -427,6 +643,8 @@ export const CashierModal: React.FC = () => {
       destinationDetails:
         withdrawMethod === 'MPESA'
           ? normalizeKenyanPhone(withdrawDestination).local
+          : withdrawMethod === 'DERIV_REAL_ACCOUNT'
+          ? `Deriv Official Cashier (${realAccount.loginId})`
           : withdrawDestination,
       withdrawalDirection: 'FROM_REAL',
     });
@@ -571,7 +789,7 @@ export const CashierModal: React.FC = () => {
                 </span>
               </div>
               <p className="text-[11px] text-slate-300">
-                Independent Money Transfers (KCB App, PayHero, Valtex, D Cash, B2B — No Deriv needed) &amp; Deriv M-Pesa Cashier ({safaricomPhone})
+                Independent Money Transfers (KCB iBank, Daraja B2B — No Deriv needed) &amp; Deriv M-Pesa Cashier ({safaricomPhone})
               </p>
             </div>
           </div>
@@ -614,6 +832,19 @@ export const CashierModal: React.FC = () => {
         <div className="flex items-center px-4 bg-slate-50 border-b border-slate-200 text-xs font-medium overflow-x-auto no-scrollbar">
           <button
             type="button"
+            onClick={() => setCashierTab('deriv_mpesa')}
+            className={`flex items-center gap-2 py-3 px-3.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+              cashierTab === 'deriv_mpesa'
+                ? 'border-emerald-700 text-emerald-950 font-bold bg-white'
+                : 'border-transparent text-slate-500 hover:text-slate-900'
+            }`}
+          >
+            <ShieldCheck className="w-4 h-4 text-emerald-700" />
+            <span>Deriv M-Pesa</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setCashierTab('deposit');
               setDepositMethod('MPESA');
@@ -651,10 +882,6 @@ export const CashierModal: React.FC = () => {
             type="button"
             onClick={() => {
               setCashierTab('withdrawal');
-              if (withdrawMethod === 'DERIV_REAL_ACCOUNT') {
-                setWithdrawMethod('MPESA');
-                setWithdrawDestination(safaricomPhone);
-              }
               setWithdrawSuccessMsg(null);
               setWithdrawErrorMsg(null);
               setB2cVerifyResult(null);
@@ -684,60 +911,6 @@ export const CashierModal: React.FC = () => {
             {cashierTransactions.some((t) => t.method === 'DERIV_P2P' && t.status === 'PENDING') && (
               <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-amber-100 text-amber-800 font-bold">
                 {cashierTransactions.filter((t) => t.method === 'DERIV_P2P' && t.status === 'PENDING').length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setCashierTab('dcash')}
-            className={`flex items-center gap-2 py-3 px-3.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
-              cashierTab === 'dcash'
-                ? 'border-teal-600 text-teal-800 font-bold bg-white'
-                : 'border-transparent text-slate-500 hover:text-slate-900'
-            }`}
-          >
-            <Wallet className="w-4 h-4 text-teal-600" />
-            <span>D Cash App</span>
-            {cashierTransactions.some((t) => t.method === 'D_CASH' && t.status === 'PENDING') && (
-              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-amber-100 text-amber-800 font-bold">
-                {cashierTransactions.filter((t) => t.method === 'D_CASH' && t.status === 'PENDING').length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setCashierTab('valtex')}
-            className={`flex items-center gap-2 py-3 px-3.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
-              cashierTab === 'valtex'
-                ? 'border-[#0b1930] text-[#0b1930] font-bold bg-white'
-                : 'border-transparent text-slate-500 hover:text-slate-900'
-            }`}
-          >
-            <Zap className="w-4 h-4 text-[#2bbbad]" />
-            <span>Valtex</span>
-            {cashierTransactions.some((t) => t.method === 'VALTEX' && t.status === 'PENDING') && (
-              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-amber-100 text-amber-800 font-bold">
-                {cashierTransactions.filter((t) => t.method === 'VALTEX' && t.status === 'PENDING').length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setCashierTab('payhero')}
-            className={`flex items-center gap-2 py-3 px-3.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
-              cashierTab === 'payhero'
-                ? 'border-indigo-700 text-indigo-900 font-bold bg-white'
-                : 'border-transparent text-slate-500 hover:text-slate-900'
-            }`}
-          >
-            <Wallet className="w-4 h-4 text-indigo-600" />
-            <span>PayHero</span>
-            {cashierTransactions.some((t) => t.method === 'PAYHERO' && t.status === 'PENDING') && (
-              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-amber-100 text-amber-800 font-bold">
-                {cashierTransactions.filter((t) => t.method === 'PAYHERO' && t.status === 'PENDING').length}
               </span>
             )}
           </button>
@@ -876,9 +1049,36 @@ export const CashierModal: React.FC = () => {
             />
           )}
 
+          {cashierTab !== 'kcb' &&
+            cashierTab !== 'history' &&
+            cashierTab !== 'diagnostics' &&
+            cashierTransactions.some((t) => t.method === 'KCB_BANK') && (
+              <KcbTransferTracker
+                compact={true}
+                defaultFilter={cashierTab === 'deposit' ? 'KCB_TO_DERIV' : 'ALL'}
+              />
+            )}
+
+          {/* TAB 0: DERIV M-PESA CASHIER (UNIFIED DEPOSIT & WITHDRAWAL) */}
+          {cashierTab === 'deriv_mpesa' && (
+            <DerivMpesaCashierPanel
+              onOpenConnectToken={() => {
+                setIsCashierOpen(false);
+                setIsConnectModalOpen(true);
+              }}
+            />
+          )}
+
           {/* TAB 1: M-PESA DEPOSIT */}
           {cashierTab === 'deposit' && (
             <div className="space-y-4">
+              <DerivAuthGuardBar
+                contextLabel="Deriv Deposit Account Bridge"
+                onOpenConnectToken={() => {
+                  setIsCashierOpen(false);
+                  setIsConnectModalOpen(true);
+                }}
+              />
               {/* Authentic Safaricom Daraja M-Pesa Status & Env Config Banner */}
               <div
                 className={`p-3.5 rounded-xl border space-y-2.5 ${
@@ -1156,15 +1356,46 @@ export const CashierModal: React.FC = () => {
 
                   <button
                     type="button"
-                    onClick={() => {
-                      setPayheroInitialAction('DEPOSIT');
-                      setCashierTab('payhero');
-                    }}
-                    className="p-3 rounded-xl border flex flex-col items-start gap-1.5 transition-all cursor-pointer bg-indigo-50/50 border-indigo-300 text-slate-900 hover:border-indigo-600 hover:bg-indigo-50"
+                    onClick={() => setDepositMethod('DERIV_REAL_ACCOUNT')}
+                    className={`p-3 rounded-xl border flex flex-col items-start gap-1.5 transition-all cursor-pointer ${
+                      depositMethod === 'DERIV_REAL_ACCOUNT'
+                        ? 'bg-[#0b1930] border-[#0b1930] text-white shadow-xs'
+                        : 'bg-white border-slate-200 text-slate-700 hover:border-[#2bbbad]'
+                    }`}
                   >
-                    <Wallet className="w-4 h-4 text-indigo-600" />
-                    <span className="font-bold text-xs text-slate-900">PayHero STK</span>
-                    <span className="text-[10px] text-indigo-700 font-mono font-semibold">M-Pesa API v2</span>
+                    <ShieldCheck className="w-4 h-4 text-[#2bbbad]" />
+                    <span className={`font-bold text-xs ${depositMethod === 'DERIV_REAL_ACCOUNT' ? 'text-white' : 'text-slate-900'}`}>
+                      Deriv Official Cashier
+                    </span>
+                    <span className={`text-[10px] font-mono font-semibold ${depositMethod === 'DERIV_REAL_ACCOUNT' ? 'text-teal-200' : 'text-emerald-700'}`}>
+                      Direct Card / E-Wallet
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setDepositMethod('DERIV_PAYMENT_AGENT')}
+                    className={`p-3 rounded-xl border flex flex-col items-start gap-1.5 transition-all cursor-pointer ${
+                      depositMethod === 'DERIV_PAYMENT_AGENT'
+                        ? 'bg-teal-50 border-teal-600 text-slate-900 shadow-xs ring-1 ring-teal-500/30'
+                        : 'bg-white border-slate-200 text-slate-700 hover:border-teal-400'
+                    }`}
+                  >
+                    <Users className="w-4 h-4 text-teal-700" />
+                    <span className="font-bold text-xs text-slate-900">Deriv Payment Agent</span>
+                    <span className="text-[10px] text-teal-800 font-mono font-semibold">
+                      {paymentAgents.length > 0 ? `${paymentAgents.length} Kenya Agents` : 'Local KE Agent'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setCashierTab('dp2p')}
+                    className="p-3 rounded-xl border flex flex-col items-start gap-1.5 transition-all cursor-pointer bg-teal-50/40 border-teal-200 text-slate-900 hover:border-teal-500 hover:bg-teal-50"
+                  >
+                    <Users className="w-4 h-4 text-teal-700" />
+                    <span className="font-bold text-xs text-slate-900">Deriv DP2P</span>
+                    <span className="text-[10px] text-teal-800 font-mono font-semibold">M-Pesa Escrow -&gt;</span>
                   </button>
 
                   <button
@@ -1178,26 +1409,6 @@ export const CashierModal: React.FC = () => {
                     <Landmark className="w-4 h-4 text-[#004d25]" />
                     <span className="font-bold text-xs text-slate-900">KCB iBank</span>
                     <span className="text-[10px] text-[#004d25] font-mono font-semibold">Buni STK · Paybill</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setCashierTab('valtex')}
-                    className="p-3 rounded-xl border flex flex-col items-start gap-1.5 transition-all cursor-pointer bg-slate-50 border-slate-300 text-slate-900 hover:border-[#2bbbad] hover:bg-teal-50/40"
-                  >
-                    <Zap className="w-4 h-4 text-[#2bbbad]" />
-                    <span className="font-bold text-xs text-slate-900">Valtex App</span>
-                    <span className="text-[10px] text-teal-700 font-mono font-semibold">Verified Deposit</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setCashierTab('dcash')}
-                    className="p-3 rounded-xl border flex flex-col items-start gap-1.5 transition-all cursor-pointer bg-teal-50/50 border-teal-300 text-slate-900 hover:border-teal-600 hover:bg-teal-50"
-                  >
-                    <Wallet className="w-4 h-4 text-teal-700" />
-                    <span className="font-bold text-xs text-slate-900">D Cash App</span>
-                    <span className="text-[10px] text-teal-800 font-mono font-semibold">Payment Agent KE</span>
                   </button>
 
                   <button
@@ -1363,6 +1574,74 @@ export const CashierModal: React.FC = () => {
                   </div>
                 )}
 
+                {depositMethod === 'DERIV_REAL_ACCOUNT' && (
+                  <div className="p-3.5 bg-white border border-slate-200 rounded-xl space-y-2.5 shadow-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="text-slate-900 font-bold block">Deriv Official Cashier Direct Deposit</span>
+                        <span className="text-[10px] text-slate-500 font-mono">
+                          Account {realAccount.loginId} · Live token-authenticated cashier session
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleFetchOfficialCashier('deposit')}
+                        disabled={isFetchingOfficialUrl}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0b1930] hover:bg-slate-800 text-white font-mono text-[10px] font-bold cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isFetchingOfficialUrl ? 'animate-spin' : ''}`} />
+                        <span>{isFetchingOfficialUrl ? 'Fetching...' : 'Get Live Deposit URL'}</span>
+                      </button>
+                    </div>
+                    {officialDepositUrl && (
+                      <a
+                        href={officialDepositUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-mono text-[11px] font-bold"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Launch Connected Deriv Deposit Cashier</span>
+                      </a>
+                    )}
+                  </div>
+                )}
+
+                {depositMethod === 'DERIV_PAYMENT_AGENT' && (
+                  <div className="p-3.5 bg-teal-50/50 border border-teal-200 rounded-xl space-y-2.5 shadow-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-slate-900 font-bold text-xs">Authorized Kenya Deriv Payment Agent</span>
+                      <button
+                        type="button"
+                        onClick={loadPaymentAgents}
+                        disabled={isLoadingAgents}
+                        className="inline-flex items-center gap-1 text-[10px] font-mono font-bold text-teal-800 hover:underline cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isLoadingAgents ? 'animate-spin' : ''}`} />
+                        <span>Refresh KE Agents</span>
+                      </button>
+                    </div>
+                    <select
+                      value={selectedDepositAgentId}
+                      onChange={(e) => setSelectedDepositAgentId(e.target.value)}
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-xs text-slate-900 font-semibold"
+                    >
+                      {paymentAgents.length === 0 ? (
+                        <option value="">No live Kenya Payment Agent loaded</option>
+                      ) : (
+                        paymentAgents.map((ag) => (
+                          <option key={ag.loginId} value={ag.loginId}>
+                            {ag.name} ({ag.loginId}) · Fee {ag.depositCommission}%
+                          </option>
+                        ))
+                      )}
+                    </select>
+                    <div className="text-[10px] font-mono text-slate-600">
+                      Deposits via a Payment Agent settle directly between your M-Pesa/Bank and the agent for {realAccount.loginId}.
+                    </div>
+                  </div>
+                )}
+
                 {depositMethod === 'CRYPTO_USDT' && (
                   <div className="p-3.5 bg-white border border-slate-200 rounded-xl space-y-3 shadow-xs">
                     <div className="flex items-center justify-between">
@@ -1467,6 +1746,13 @@ export const CashierModal: React.FC = () => {
           {/* TAB 2: DERIV TRANSFER (SEPARATE FROM M-PESA DEPOSIT) */}
           {cashierTab === 'deriv_transfer' && (
             <div className="space-y-4">
+              <DerivAuthGuardBar
+                contextLabel="Deriv Transfer & Payout Bridge"
+                onOpenConnectToken={() => {
+                  setIsCashierOpen(false);
+                  setIsConnectModalOpen(true);
+                }}
+              />
               {/* Deriv Real Account Sync & WebSocket / Env API Config Card */}
               <div className="p-3.5 bg-white border border-slate-200 rounded-xl shadow-xs space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1509,6 +1795,17 @@ export const CashierModal: React.FC = () => {
                         <span>Connect Deriv Token</span>
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsCashierOpen(false);
+                        openKcbDebitDrawer();
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#004d25] hover:bg-[#006633] text-white font-mono text-[10px] font-bold cursor-pointer"
+                    >
+                      <Landmark className="w-3 h-3 text-[#84bd00]" />
+                      <span>KCB Debit</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => switchAccountMode(!account.isReal)}
@@ -1667,7 +1964,291 @@ export const CashierModal: React.FC = () => {
                 </div>
               )}
 
-              {account.isReal ? (
+              {/* 3-Rail Deriv Transfer Selector: Internal CR/MT5 | M-Pesa B2C | KCB iBank */}
+              <div className="p-3 bg-white border border-slate-200 rounded-xl shadow-xs space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-slate-900 text-xs">Select Transfer Destination Rail</span>
+                  <span className="text-[10px] font-mono text-slate-500">
+                    Funded from {transferRail === 'DERIV_INTERNAL' && !account.isReal ? account.loginId : realAccount.loginId}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => setTransferRail('DERIV_INTERNAL')}
+                    className={`p-2.5 rounded-xl border text-left cursor-pointer transition-colors ${
+                      transferRail === 'DERIV_INTERNAL'
+                        ? 'bg-[#0b1930] border-[#0b1930] text-white shadow-xs'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <div className="font-bold flex items-center gap-1.5">
+                      <ArrowLeftRight className={`w-3.5 h-3.5 ${transferRail === 'DERIV_INTERNAL' ? 'text-[#2bbbad]' : 'text-[#0b1930]'}`} />
+                      <span>Deriv CR / MT5</span>
+                    </div>
+                    <div className={`text-[9px] mt-0.5 ${transferRail === 'DERIV_INTERNAL' ? 'text-slate-300' : 'text-slate-500'}`}>
+                      Internal Sub-Account Transfer
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setTransferRail('MPESA_B2C')}
+                    className={`p-2.5 rounded-xl border text-left cursor-pointer transition-colors ${
+                      transferRail === 'MPESA_B2C'
+                        ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <div className="font-bold flex items-center gap-1.5">
+                      <Smartphone className="w-3.5 h-3.5" />
+                      <span>Safaricom M-Pesa (B2C)</span>
+                    </div>
+                    <div className={`text-[9px] mt-0.5 ${transferRail === 'MPESA_B2C' ? 'text-emerald-100' : 'text-slate-500'}`}>
+                      Deriv Real -&gt; M-Pesa Express
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setTransferRail('KCB_IBANK')}
+                    className={`p-2.5 rounded-xl border text-left cursor-pointer transition-colors ${
+                      transferRail === 'KCB_IBANK'
+                        ? 'bg-[#004d25] border-[#004d25] text-white shadow-xs'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <div className="font-bold flex items-center gap-1.5">
+                      <Landmark className={`w-3.5 h-3.5 ${transferRail === 'KCB_IBANK' ? 'text-[#84bd00]' : 'text-[#004d25]'}`} />
+                      <span>KCB iBank (IFT / 522522)</span>
+                    </div>
+                    <div className={`text-[9px] mt-0.5 ${transferRail === 'KCB_IBANK' ? 'text-emerald-100' : 'text-slate-500'}`}>
+                      Deriv Real -&gt; KCB Bank Payout
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              {transferRail === 'MPESA_B2C' ? (
+                <form onSubmit={handleDerivTransferSubmit} className="space-y-3.5">
+                  <div className="p-3.5 bg-white border border-emerald-200 rounded-xl space-y-2 shadow-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-slate-800 font-bold">
+                        Recipient Safaricom M-Pesa Number (from {realAccount.loginId})
+                      </label>
+                      <span className="text-[10px] font-mono text-emerald-700 font-semibold">
+                        MSISDN: {normalizeKenyanPhone(transferMpesaPhone).msisdn}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={transferMpesaPhone}
+                        onChange={(e) => setTransferMpesaPhone(e.target.value)}
+                        placeholder="0793950512"
+                        className="flex-1 min-w-[160px] px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-sm text-slate-900 font-semibold focus:outline-none focus:border-emerald-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setTransferMpesaPhone('0728424076')}
+                        className="px-2.5 py-2 rounded-xl border bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-800 font-mono text-[10px] font-bold cursor-pointer"
+                      >
+                        0728424076
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTransferMpesaPhone('0793950512')}
+                        className="px-2.5 py-2 rounded-xl border bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-800 font-mono text-[10px] font-bold cursor-pointer"
+                      >
+                        0793950512
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 bg-white border border-slate-200 rounded-xl shadow-xs">
+                    <div className="flex items-center justify-between text-slate-600 mb-1.5">
+                      <span className="font-bold text-slate-800">Transfer Amount (USD)</span>
+                      <span className="text-emerald-700 font-mono font-bold tabular-nums">
+                        = KES {usdToKes(transferAmount).toLocaleString()} · Avail: ${realAccount.balance.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="relative mb-2">
+                      <span className="absolute inset-y-0 left-0 pl-3 flex items-center text-slate-400 font-mono text-sm">$</span>
+                      <input
+                        type="number"
+                        min={10}
+                        max={realAccount.balance}
+                        step={5}
+                        value={transferAmount}
+                        onChange={(e) => setTransferAmount(Number(e.target.value))}
+                        className="w-full pl-8 pr-3 py-2.5 bg-white border border-slate-300 rounded-xl font-mono text-base text-slate-900 font-bold focus:outline-none focus:border-emerald-600 tabular-nums"
+                      />
+                    </div>
+                    <div className="grid grid-cols-5 gap-1 font-mono text-[11px]">
+                      {[25, 50, 100, 250].map((amt) => (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => setTransferAmount(amt)}
+                          className={`py-1.5 rounded-lg border transition-colors cursor-pointer ${
+                            transferAmount === amt
+                              ? 'bg-emerald-600 text-white border-emerald-600 font-bold'
+                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          ${amt}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setTransferAmount(Math.floor(realAccount.balance))}
+                        className="py-1.5 rounded-lg border bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100 cursor-pointer font-bold"
+                      >
+                        Max
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isTransferLoading || transferAmount < 10 || transferAmount > realAccount.balance}
+                    className="w-full min-h-[46px] py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl shadow-md font-mono text-xs transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    <Smartphone className="w-4 h-4" />
+                    <span>
+                      {isTransferLoading
+                        ? 'DISPATCHING M-PESA TRANSFER...'
+                        : `TRANSFER $${transferAmount.toFixed(2)} (KES ${usdToKes(transferAmount).toLocaleString()}) -> ${
+                            normalizeKenyanPhone(transferMpesaPhone).local || 'M-PESA'
+                          }`}
+                    </span>
+                  </button>
+                </form>
+              ) : transferRail === 'KCB_IBANK' ? (
+                <form onSubmit={handleDerivTransferSubmit} className="space-y-3.5">
+                  <div className="p-3.5 bg-white border border-emerald-200 rounded-xl space-y-2.5 shadow-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900">KCB iBank Payout Destination (from {realAccount.loginId})</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsCashierOpen(false);
+                          openKcbDebitDrawer();
+                        }}
+                        className="text-[10px] font-mono font-bold text-[#004d25] hover:underline cursor-pointer"
+                      >
+                        Open KCB Debit Drawer -&gt;
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 font-mono text-[10px]">
+                      {(
+                        [
+                          { id: 'kcb_account', label: 'KCB IFT' },
+                          { id: 'paybill_522522', label: 'Paybill 522522' },
+                          { id: 'kcb_vooma', label: 'KCB Vooma' },
+                          { id: 'pesalink', label: 'PesaLink' },
+                        ] as const
+                      ).map((r) => (
+                        <button
+                          key={r.id}
+                          type="button"
+                          onClick={() => setTransferKcbRail(r.id)}
+                          className={`py-2 px-2 rounded-lg border cursor-pointer font-bold ${
+                            transferKcbRail === r.id
+                              ? 'bg-[#004d25] text-white border-[#004d25]'
+                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {r.label}
+                        </button>
+                      ))}
+                    </div>
+                    {transferKcbRail === 'kcb_vooma' ? (
+                      <input
+                        type="text"
+                        value={transferMpesaPhone}
+                        onChange={(e) => setTransferMpesaPhone(e.target.value)}
+                        placeholder="KCB Vooma Mobile (e.g. 0728424076)"
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs text-slate-900 font-semibold"
+                      />
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={transferKcbAccount}
+                          onChange={(e) => setTransferKcbAccount(e.target.value)}
+                          placeholder="KCB Account No. (e.g. 1100293847)"
+                          className="px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs text-slate-900 font-semibold"
+                        />
+                        <input
+                          type="text"
+                          value={transferKcbName}
+                          onChange={(e) => setTransferKcbName(e.target.value)}
+                          placeholder="Beneficiary Holder Name (optional)"
+                          className="px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs text-slate-900"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="p-3.5 bg-white border border-slate-200 rounded-xl shadow-xs">
+                    <div className="flex items-center justify-between text-slate-600 mb-1.5">
+                      <span className="font-bold text-slate-800">Transfer Amount (USD)</span>
+                      <span className="text-emerald-700 font-mono font-bold tabular-nums">
+                        = KES {usdToKes(transferAmount).toLocaleString()} · Avail: ${realAccount.balance.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="relative mb-2">
+                      <span className="absolute inset-y-0 left-0 pl-3 flex items-center text-slate-400 font-mono text-sm">$</span>
+                      <input
+                        type="number"
+                        min={10}
+                        max={realAccount.balance}
+                        step={5}
+                        value={transferAmount}
+                        onChange={(e) => setTransferAmount(Number(e.target.value))}
+                        className="w-full pl-8 pr-3 py-2.5 bg-white border border-slate-300 rounded-xl font-mono text-base text-slate-900 font-bold focus:outline-none focus:border-[#004d25] tabular-nums"
+                      />
+                    </div>
+                    <div className="grid grid-cols-5 gap-1 font-mono text-[11px]">
+                      {[25, 50, 100, 250].map((amt) => (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => setTransferAmount(amt)}
+                          className={`py-1.5 rounded-lg border transition-colors cursor-pointer ${
+                            transferAmount === amt
+                              ? 'bg-[#004d25] text-white border-[#004d25] font-bold'
+                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          ${amt}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setTransferAmount(Math.floor(realAccount.balance))}
+                        className="py-1.5 rounded-lg border bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100 cursor-pointer font-bold"
+                      >
+                        Max
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isTransferLoading || transferAmount < 10 || transferAmount > realAccount.balance}
+                    className="w-full min-h-[46px] py-3 bg-[#004d25] hover:bg-[#006633] text-white font-bold rounded-xl shadow-md font-mono text-xs transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    <Landmark className="w-4 h-4 text-[#84bd00]" />
+                    <span>
+                      {isTransferLoading
+                        ? 'DISPATCHING KCB TRANSFER...'
+                        : `TRANSFER $${transferAmount.toFixed(2)} (KES ${usdToKes(transferAmount).toLocaleString()}) -> KCB IBANK`}
+                    </span>
+                  </button>
+                </form>
+              ) : account.isReal ? (
                 <form onSubmit={handleDerivTransferSubmit} className="space-y-3.5">
                   <div className="p-3.5 bg-white border border-slate-200 rounded-xl space-y-2.5 shadow-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1914,17 +2495,6 @@ export const CashierModal: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setPayheroInitialAction('TRANSFER');
-                    setCashierTab('payhero');
-                  }}
-                  className="p-2.5 rounded-xl bg-indigo-50/60 hover:bg-indigo-100 border border-indigo-300 text-indigo-900 font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Wallet className="w-3.5 h-3.5 text-indigo-600" />
-                  <span>PayHero Transfer</span>
-                </button>
-                <button
-                  type="button"
                   onClick={() => setCashierTab('dp2p')}
                   className="p-2.5 rounded-xl bg-white hover:bg-emerald-50 border border-slate-200 hover:border-emerald-300 text-slate-800 font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                 >
@@ -1938,14 +2508,6 @@ export const CashierModal: React.FC = () => {
                 >
                   <Smartphone className="w-3.5 h-3.5 text-emerald-600" />
                   <span>M-Pesa Deposit</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCashierTab('valtex')}
-                  className="p-2.5 rounded-xl bg-white hover:bg-teal-50 border border-slate-200 hover:border-teal-300 text-slate-800 font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Zap className="w-3.5 h-3.5 text-[#2bbbad]" />
-                  <span>Valtex Transfer</span>
                 </button>
                 <a
                   href="https://app.deriv.com/cashier/account-transfer"
@@ -1963,6 +2525,13 @@ export const CashierModal: React.FC = () => {
           {/* TAB 3: WITHDRAWAL (EXTERNAL PAYOUTS) */}
           {cashierTab === 'withdrawal' && (
             <div className="space-y-4">
+              <DerivAuthGuardBar
+                contextLabel="Deriv Withdrawal Account Bridge"
+                onOpenConnectToken={() => {
+                  setIsCashierOpen(false);
+                  setIsConnectModalOpen(true);
+                }}
+              />
               {/* Deriv Real Account Direct Sync Banner */}
               <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2128,8 +2697,8 @@ export const CashierModal: React.FC = () => {
                           mpesaGatewayStatus.b2cShortcode || mpesaGatewayStatus.shortcode
                         }), Daraja B2B (Shortcode #${
                           mpesaGatewayStatus.b2bShortcode || mpesaGatewayStatus.shortcode
-                        }), KCB Buni OAuth, & PayHero API v2 are online for live payouts & transfers.`
-                      : 'Direct server payouts (Daraja B2C, Daraja B2B, KCB Buni, & PayHero) activate automatically from saved Secrets.'}
+                        }), KCB Buni OAuth, & Safaricom Daraja endpoints are online for live payouts & transfers.`
+                      : 'Direct server payouts (Daraja B2C, Daraja B2B, & KCB Buni) activate automatically from saved Secrets.'}
                   </div>
                 </div>
               </div>
@@ -2459,7 +3028,7 @@ export const CashierModal: React.FC = () => {
               {/* Withdrawal Method Selection */}
               <div>
                 <label className="text-slate-700 font-bold block mb-2">Select Withdrawal Destination</label>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   <button
                     type="button"
                     onClick={() => {
@@ -2479,6 +3048,38 @@ export const CashierModal: React.FC = () => {
 
                   <button
                     type="button"
+                    onClick={() => setWithdrawMethod('DERIV_PAYMENT_AGENT')}
+                    className={`p-3 rounded-xl border flex flex-col items-start gap-1.5 transition-all cursor-pointer ${
+                      withdrawMethod === 'DERIV_PAYMENT_AGENT'
+                        ? 'bg-teal-50 border-teal-600 text-slate-900 shadow-xs'
+                        : 'bg-white border-slate-200 text-slate-700 hover:border-teal-400'
+                    }`}
+                  >
+                    <Users className="w-4 h-4 text-teal-700" />
+                    <span className="font-bold text-xs text-slate-900">Deriv Payment Agent</span>
+                    <span className="text-[10px] text-teal-800 font-mono font-semibold">paymentagent_withdraw</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setWithdrawMethod('DERIV_REAL_ACCOUNT')}
+                    className={`p-3 rounded-xl border flex flex-col items-start gap-1.5 transition-all cursor-pointer ${
+                      withdrawMethod === 'DERIV_REAL_ACCOUNT'
+                        ? 'bg-[#0b1930] border-[#0b1930] text-white shadow-xs'
+                        : 'bg-white border-slate-200 text-slate-700 hover:border-[#2bbbad]'
+                    }`}
+                  >
+                    <ShieldCheck className="w-4 h-4 text-[#2bbbad]" />
+                    <span className={`font-bold text-xs ${withdrawMethod === 'DERIV_REAL_ACCOUNT' ? 'text-white' : 'text-slate-900'}`}>
+                      Deriv Official Cashier
+                    </span>
+                    <span className={`text-[10px] font-mono font-semibold ${withdrawMethod === 'DERIV_REAL_ACCOUNT' ? 'text-teal-200' : 'text-emerald-700'}`}>
+                      Direct Cashier Link
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => {
                       setKcbInitialAction('WITHDRAWAL');
                       setCashierTab('kcb');
@@ -2488,29 +3089,6 @@ export const CashierModal: React.FC = () => {
                     <Landmark className="w-4 h-4 text-[#004d25]" />
                     <span className="font-bold text-xs text-slate-900">KCB iBank</span>
                     <span className="text-[10px] text-[#004d25] font-mono font-semibold">IFT / 522522</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPayheroInitialAction('WITHDRAWAL');
-                      setCashierTab('payhero');
-                    }}
-                    className="p-3 rounded-xl border flex flex-col items-start gap-1.5 transition-all cursor-pointer bg-indigo-50/50 border-indigo-300 text-slate-900 hover:border-indigo-600 hover:bg-indigo-50"
-                  >
-                    <Wallet className="w-4 h-4 text-indigo-600" />
-                    <span className="font-bold text-xs text-slate-900">PayHero Payout</span>
-                    <span className="text-[10px] text-indigo-700 font-mono font-semibold">M-Pesa / Bank</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setCashierTab('valtex')}
-                    className="p-3 rounded-xl border flex flex-col items-start gap-1.5 transition-all cursor-pointer bg-slate-50 border-slate-300 text-slate-900 hover:border-[#2bbbad] hover:bg-teal-50/40"
-                  >
-                    <Zap className="w-4 h-4 text-[#2bbbad]" />
-                    <span className="font-bold text-xs text-slate-900">Valtex App</span>
-                    <span className="text-[10px] text-teal-700 font-mono font-semibold">Callback Payout</span>
                   </button>
 
                   <button
@@ -2532,16 +3110,6 @@ export const CashierModal: React.FC = () => {
 
                   <button
                     type="button"
-                    onClick={() => setCashierTab('dcash')}
-                    className="p-3 rounded-xl border flex flex-col items-start gap-1.5 transition-all cursor-pointer bg-teal-50/70 border-teal-300 text-slate-900 hover:bg-teal-100/70"
-                  >
-                    <Wallet className="w-4 h-4 text-teal-700" />
-                    <span className="font-bold text-xs text-slate-900">D Cash App</span>
-                    <span className="text-[10px] text-teal-800 font-mono font-semibold">Real Payout KE</span>
-                  </button>
-
-                  <button
-                    type="button"
                     onClick={() => setCashierTab('dp2p')}
                     className="p-3 rounded-xl border flex flex-col items-start gap-1.5 transition-all cursor-pointer bg-emerald-50/60 border-emerald-300 text-slate-900 hover:bg-emerald-100/70"
                   >
@@ -2554,67 +3122,159 @@ export const CashierModal: React.FC = () => {
 
               {/* Withdrawal Form */}
               <form onSubmit={handleWithdrawSubmit} className="space-y-4">
-                <div className="p-3.5 bg-white border border-slate-200 rounded-xl space-y-2 shadow-xs">
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-slate-700 font-bold">
-                      {withdrawMethod === 'MPESA'
-                        ? 'Recipient SafariCom M-Pesa Phone Number'
-                        : withdrawMethod === 'CRYPTO_USDT'
-                        ? 'Recipient USDT TRC20 Wallet Address'
-                        : 'Recipient Account Details'}
-                    </label>
-                    {withdrawMethod === 'MPESA' && (
-                      <span className="text-[10px] font-mono text-emerald-700 font-semibold">
-                        MSISDN: {normalizeKenyanPhone(withdrawDestination).msisdn}
+                {withdrawMethod === 'DERIV_PAYMENT_AGENT' ? (
+                  <div className="p-3.5 bg-teal-50/50 border border-teal-200 rounded-xl space-y-2.5 shadow-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-slate-900 font-bold text-xs">
+                        Authorized Kenya Deriv Payment Agent (`paymentagent_withdraw`)
                       </span>
+                      <button
+                        type="button"
+                        onClick={loadPaymentAgents}
+                        disabled={isLoadingAgents}
+                        className="inline-flex items-center gap-1 text-[10px] font-mono font-bold text-teal-800 hover:underline cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isLoadingAgents ? 'animate-spin' : ''}`} />
+                        <span>Refresh KE Agents</span>
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <select
+                        value={selectedWithdrawAgentId}
+                        onChange={(e) => setSelectedWithdrawAgentId(e.target.value)}
+                        className="px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-xs text-slate-900 font-semibold"
+                      >
+                        {paymentAgents.length === 0 ? (
+                          <option value="">No live Kenya Payment Agent loaded</option>
+                        ) : (
+                          paymentAgents.map((ag) => (
+                            <option key={ag.loginId} value={ag.loginId}>
+                              {ag.name} ({ag.loginId})
+                            </option>
+                          ))
+                        )}
+                      </select>
+                      <input
+                        type="text"
+                        value={withdrawVerificationCode}
+                        onChange={(e) => setWithdrawVerificationCode(e.target.value)}
+                        placeholder="Deriv Email Verification Code (for live WS)"
+                        className="px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-xs text-slate-900"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
+                      <input
+                        type="text"
+                        value={withdrawAgentPhone}
+                        onChange={(e) => setWithdrawAgentPhone(e.target.value)}
+                        placeholder="Recipient M-Pesa phone for agent note (0793950512)"
+                        className="px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono text-xs text-slate-900"
+                      />
+                      {(() => {
+                        const ag = paymentAgents.find((a) => a.loginId === selectedWithdrawAgentId);
+                        if (!ag) return null;
+                        return (
+                          <span className="text-[10px] font-mono text-slate-600 tabular-nums">
+                            Limits: ${ag.minWithdrawal}–${ag.maxWithdrawal.toLocaleString()} · Fee {ag.withdrawalCommission}%
+                          </span>
+                        );
+                      })()}
+                    </div>
+                  </div>
+                ) : withdrawMethod === 'DERIV_REAL_ACCOUNT' ? (
+                  <div className="p-3.5 bg-white border border-slate-200 rounded-xl space-y-2.5 shadow-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="text-slate-900 font-bold block">Deriv Official Cashier Direct Withdrawal</span>
+                        <span className="text-[10px] text-slate-500 font-mono">
+                          Account {realAccount.loginId} · Generates an official Deriv cashier withdrawal session URL
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleFetchOfficialCashier('withdraw')}
+                        disabled={isFetchingOfficialUrl}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0b1930] hover:bg-slate-800 text-white font-mono text-[10px] font-bold cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isFetchingOfficialUrl ? 'animate-spin' : ''}`} />
+                        <span>{isFetchingOfficialUrl ? 'Fetching...' : 'Get Live Withdrawal URL'}</span>
+                      </button>
+                    </div>
+                    {officialWithdrawUrl && (
+                      <a
+                        href={officialWithdrawUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-mono text-[11px] font-bold"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Launch Connected Deriv Withdrawal Cashier</span>
+                      </a>
                     )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      type="text"
-                      value={withdrawDestination}
-                      onChange={(e) => setWithdrawDestination(e.target.value)}
-                      className="flex-1 min-w-[160px] px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-sm text-slate-900 font-semibold focus:outline-none focus:border-rose-500"
-                    />
-                    {withdrawMethod === 'MPESA' && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => setWithdrawDestination('0728424076')}
-                          className={`px-2.5 py-2 rounded-xl border font-mono text-[11px] font-bold cursor-pointer whitespace-nowrap ${
-                            normalizeKenyanPhone(withdrawDestination).local === '0728424076'
-                              ? 'bg-emerald-600 border-emerald-600 text-white'
-                              : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-800'
-                          }`}
-                        >
-                          Recommended: 0728424076
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setWithdrawDestination('0793950512')}
-                          className={`px-2.5 py-2 rounded-xl border font-mono text-[11px] font-bold cursor-pointer whitespace-nowrap ${
-                            normalizeKenyanPhone(withdrawDestination).local === '0793950512'
-                              ? 'bg-emerald-600 border-emerald-600 text-white'
-                              : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-800'
-                          }`}
-                        >
-                          Use 0793950512
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setWithdrawDestination('+254183974572')}
-                          className={`px-2.5 py-2 rounded-xl border font-mono text-[11px] font-bold cursor-pointer whitespace-nowrap ${
-                            normalizeKenyanPhone(withdrawDestination).local === '0183974572'
-                              ? 'bg-emerald-600 border-emerald-600 text-white'
-                              : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-800'
-                          }`}
-                        >
-                          Till Line +254183974572
-                        </button>
-                      </>
-                    )}
+                ) : (
+                  <div className="p-3.5 bg-white border border-slate-200 rounded-xl space-y-2 shadow-xs">
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-slate-700 font-bold">
+                        {withdrawMethod === 'MPESA'
+                          ? 'Recipient SafariCom M-Pesa Phone Number'
+                          : withdrawMethod === 'CRYPTO_USDT'
+                          ? 'Recipient USDT TRC20 Wallet Address'
+                          : 'Recipient Account Details'}
+                      </label>
+                      {withdrawMethod === 'MPESA' && (
+                        <span className="text-[10px] font-mono text-emerald-700 font-semibold">
+                          MSISDN: {normalizeKenyanPhone(withdrawDestination).msisdn}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={withdrawDestination}
+                        onChange={(e) => setWithdrawDestination(e.target.value)}
+                        className="flex-1 min-w-[160px] px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-sm text-slate-900 font-semibold focus:outline-none focus:border-rose-500"
+                      />
+                      {withdrawMethod === 'MPESA' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setWithdrawDestination('0728424076')}
+                            className={`px-2.5 py-2 rounded-xl border font-mono text-[11px] font-bold cursor-pointer whitespace-nowrap ${
+                              normalizeKenyanPhone(withdrawDestination).local === '0728424076'
+                                ? 'bg-emerald-600 border-emerald-600 text-white'
+                                : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-800'
+                            }`}
+                          >
+                            Recommended: 0728424076
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setWithdrawDestination('0793950512')}
+                            className={`px-2.5 py-2 rounded-xl border font-mono text-[11px] font-bold cursor-pointer whitespace-nowrap ${
+                              normalizeKenyanPhone(withdrawDestination).local === '0793950512'
+                                ? 'bg-emerald-600 border-emerald-600 text-white'
+                                : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-800'
+                            }`}
+                          >
+                            Use 0793950512
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setWithdrawDestination('+254183974572')}
+                            className={`px-2.5 py-2 rounded-xl border font-mono text-[11px] font-bold cursor-pointer whitespace-nowrap ${
+                              normalizeKenyanPhone(withdrawDestination).local === '0183974572'
+                                ? 'bg-emerald-600 border-emerald-600 text-white'
+                                : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-800'
+                            }`}
+                          >
+                            Till Line +254183974572
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
-                </div>
+                )}
 
                 {/* Amount input */}
                 <div className="p-3.5 bg-white border border-slate-200 rounded-xl shadow-xs">
@@ -2696,16 +3356,7 @@ export const CashierModal: React.FC = () => {
           {/* TAB 3: DERIV DP2P SAFARICOM M-PESA */}
           {cashierTab === 'dp2p' && <Dp2pMpesaPanel />}
 
-          {/* TAB 4: D CASH APP */}
-          {cashierTab === 'dcash' && <DCashPanel />}
-
-          {/* TAB 5: VALTEX APP */}
-          {cashierTab === 'valtex' && <ValtexPanel />}
-
-          {/* TAB 6: PAYHERO KENYA APP */}
-          {cashierTab === 'payhero' && <PayHeroPanel initialAction={payheroInitialAction} />}
-
-          {/* TAB 7: KCB BANK APP DIRECT TRANSFER */}
+          {/* TAB 4: KCB BANK APP DIRECT TRANSFER */}
           {cashierTab === 'kcb' && <KcbTransferPanel initialAction={kcbInitialAction} />}
 
           {/* TAB 5: TRANSACTION HISTORY */}

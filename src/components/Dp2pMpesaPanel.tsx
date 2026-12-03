@@ -1,8 +1,10 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useTrading } from '../context/TradingContext';
+import { useBiometric } from '../context/BiometricContext';
 import { derivWsService } from '../services/derivWs';
 import { B2BCommandId } from '../types/trading';
 import { detectKenyanCarrier, normalizeKenyanPhone } from '../utils/mpesa';
+import { DerivAuthGuardBar } from './DerivAuthGuardBar';
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -129,7 +131,9 @@ export const Dp2pMpesaPanel: React.FC = () => {
     verifyP2pReceiver,
     cashierTransactions,
     createDp2pMpesaOrder,
+    createDarajaB2bTransfer,
     confirmMpesaTransaction,
+    syncMpesaBalance,
     cancelPendingWithdrawal,
     p2pAutoRefreshEnabled,
     setP2pAutoRefreshEnabled,
@@ -137,6 +141,7 @@ export const Dp2pMpesaPanel: React.FC = () => {
     isRefreshingP2p,
     refreshP2pTransactions,
   } = useTrading();
+  const { requireStepUpAuth } = useBiometric();
 
   const [settlementRail, setSettlementRail] = useState<'DP2P_PHONE' | 'DARAJA_B2B'>('DP2P_PHONE');
   const [direction, setDirection] = useState<'DEPOSIT' | 'WITHDRAWAL'>('WITHDRAWAL');
@@ -303,6 +308,17 @@ export const Dp2pMpesaPanel: React.FC = () => {
       return;
     }
 
+    if (direction === 'WITHDRAWAL') {
+      const approved = await requireStepUpAuth(
+        'Authorize Deriv DP2P Withdrawal',
+        `$${usdAmount.toFixed(2)} USD (KES ${kesAmount.toLocaleString()}) -> ${parsedPhone.local}`
+      );
+      if (!approved) {
+        setOrderFeedback({ type: 'error', text: 'Biometric / Passkey verification cancelled. Order was not submitted.' });
+        return;
+      }
+    }
+
     setIsSubmitting(true);
     if (direction === 'WITHDRAWAL' && !matchedVerifiedReceiver) {
       await verifyP2pReceiver({ phone: parsedPhone.local });
@@ -389,41 +405,49 @@ export const Dp2pMpesaPanel: React.FC = () => {
       return;
     }
 
+    if (!b2bStandalone && usdAmount > realAccount.balance) {
+      setOrderFeedback({
+        type: 'error',
+        text: `Insufficient Deriv Real balance ($${realAccount.balance.toFixed(2)}). Enable Standalone B2B Transfer or lower the amount.`,
+      });
+      return;
+    }
+
+    const authorized = await requireStepUpAuth(
+      'Authorize Daraja B2B Settlement',
+      `$${usdAmount.toFixed(2)} USD (KES ${kesAmount.toLocaleString()}) -> ${cleanPartyB}`
+    );
+    if (!authorized) {
+      setOrderFeedback({
+        type: 'error',
+        text: 'Biometric / Passkey verification cancelled. B2B transfer was not dispatched.',
+      });
+      return;
+    }
+
     setIsSubmittingB2b(true);
     try {
-      const res = await fetch('/api/mpesa/b2b-transfer', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          partyB: cleanPartyB,
-          commandId: b2bCommandId,
-          accountReference: b2bAccountRef || (b2bStandalone ? 'B2B-TRANSFER' : realAccount.loginId),
-          usdAmount,
-          kesAmount,
-          requesterPhone: parsedPhone.valid ? parsedPhone.msisdn : undefined,
-          merchantName: b2bStandalone ? undefined : selectedAdvert?.advertiserName,
-          loginId: b2bStandalone ? undefined : realAccount.loginId,
-          standalone: b2bStandalone,
-        }),
+      const res = await createDarajaB2bTransfer({
+        partyB: cleanPartyB,
+        commandId: b2bCommandId,
+        accountReference: b2bAccountRef || (b2bStandalone ? 'B2B-TRANSFER' : realAccount.loginId),
+        usdAmount,
+        kesAmount,
+        requesterPhone: parsedPhone.valid ? parsedPhone.msisdn : undefined,
+        merchantName: b2bStandalone ? undefined : selectedAdvert?.advertiserName,
+        standalone: b2bStandalone,
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) {
+      if (!res.success) {
         setOrderFeedback({
           type: 'error',
-          text: data.error || 'Safaricom Daraja B2B transfer was rejected or gateway secrets are incomplete.',
+          text: res.message,
         });
       } else {
         setOrderFeedback({
           type: 'success',
-          text: `${data.message} ConversationID: ${data.conversationId} (tracked in Diagnostics & Webhooks).`,
+          text: `${res.message} ConversationID: ${res.conversationId} (tracked in Diagnostics & Webhooks).`,
         });
-        await refreshP2pTransactions(true);
       }
-    } catch {
-      setOrderFeedback({
-        type: 'error',
-        text: 'Network error calling /api/mpesa/b2b-transfer.',
-      });
     } finally {
       setIsSubmittingB2b(false);
     }
@@ -467,6 +491,8 @@ export const Dp2pMpesaPanel: React.FC = () => {
           <span>Deriv DP2P Portal</span>
         </a>
       </div>
+
+      <DerivAuthGuardBar contextLabel="Deriv DP2P Account Bridge" />
 
       {/* Settlement Rail Switch: DP2P Phone Escrow vs Daraja B2B Business Paybill/Till */}
       <div className="grid grid-cols-2 gap-2 p-1 bg-white border border-slate-200 rounded-xl shadow-xs font-mono text-xs">
@@ -1236,23 +1262,51 @@ export const Dp2pMpesaPanel: React.FC = () => {
 
                   {order.status === 'PENDING' && (
                     <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-amber-200/80">
-                      <input
-                        type="text"
-                        value={receiptInputs[order.id] || ''}
-                        onChange={(e) => {
-                          setReceiptError(null);
-                          setReceiptInputs((prev) => ({ ...prev, [order.id]: e.target.value }));
-                        }}
-                        placeholder="Required M-Pesa / DP2P Code (e.g. SLK82940PQ)"
-                        className="flex-1 min-w-[180px] px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 text-[11px] focus:outline-none focus:border-emerald-600"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => handleConfirmOrderReceipt(order.id)}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold cursor-pointer"
-                      >
-                        Confirm Receipt
-                      </button>
+                      {order.conversationId ? (
+                        <>
+                          <span className="flex-1 min-w-[180px] text-[10px] font-mono text-amber-900">
+                            Awaiting live {order.methodName?.includes('Daraja') ? 'Safaricom B2B callback' : 'DP2P status'} · Ref: {order.conversationId}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setReceiptError(null);
+                              if (order.methodName?.includes('Daraja')) {
+                                const res = await syncMpesaBalance();
+                                if (!res.confirmedCount && res.message) {
+                                  setOrderFeedback({ type: 'info', text: res.message });
+                                }
+                              } else {
+                                await refreshP2pTransactions(false);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-[#0b1930] hover:bg-slate-800 text-white text-[10px] font-bold cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Check Status</span>
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <input
+                            type="text"
+                            value={receiptInputs[order.id] || ''}
+                            onChange={(e) => {
+                              setReceiptError(null);
+                              setReceiptInputs((prev) => ({ ...prev, [order.id]: e.target.value }));
+                            }}
+                            placeholder="Required M-Pesa / DP2P Code (e.g. SLK82940PQ)"
+                            className="flex-1 min-w-[180px] px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 text-[11px] focus:outline-none focus:border-emerald-600"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleConfirmOrderReceipt(order.id)}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold cursor-pointer"
+                          >
+                            Confirm Receipt
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
                         onClick={() => {

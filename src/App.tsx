@@ -16,9 +16,11 @@ import { AccumulatorsView } from './components/AccumulatorsView';
 import { AutoTradeView } from './components/AutoTradeView';
 import { PriceAlertsDrawer } from './components/PriceAlertsDrawer';
 import { CashierModal } from './components/CashierModal';
+import { KcbDebitTransferDrawer } from './components/KcbDebitTransferDrawer';
 import { PlayStorePublishModal } from './components/PlayStorePublishModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { BiometricProvider } from './context/BiometricContext';
+import { AuthProvider } from './context/AuthContext';
 import { BiometricLockScreen } from './components/BiometricLockScreen';
 import { BiometricSecurityModal, BiometricStepUpModal } from './components/BiometricSecurityModal';
 import { Bell, X } from 'lucide-react';
@@ -154,6 +156,7 @@ const AppShell: React.FC = () => {
       <DerivConnectModal />
       <TraderProfileModal />
       <CashierModal />
+      <KcbDebitTransferDrawer />
       <PlayStorePublishModal isOpen={isPlayStoreOpen} onClose={() => setIsPlayStoreOpen(false)} />
       <OfflineIndicator />
       <BiometricSecurityModal />
@@ -165,10 +168,12 @@ const AppShell: React.FC = () => {
 
 export default function App() {
   return (
-    <BiometricProvider>
-      <TradingProvider>
-        <AppShell />
-      </TradingProvider>
-    </BiometricProvider>
+    <AuthProvider>
+      <BiometricProvider>
+        <TradingProvider>
+          <AppShell />
+        </TradingProvider>
+      </BiometricProvider>
+    </AuthProvider>
   );
 }

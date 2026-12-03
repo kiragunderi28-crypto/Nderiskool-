@@ -1,5 +1,6 @@
 import express, { Request, Response } from 'express';
 import crypto from 'crypto';
+import dns from 'dns';
 import fs from 'fs';
 import http from 'http';
 import dotenv from 'dotenv';
@@ -15,6 +16,12 @@ import {
   type RegistrationResponseJSON,
   type AuthenticationResponseJSON,
 } from '@simplewebauthn/server';
+import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  getOrCreateUser,
+  listUserLedgerEntries,
+  upsertUserLedgerEntry,
+} from './src/db/users.ts';
 
 dotenv.config({ override: true });
 
@@ -60,12 +67,6 @@ interface MpesaTxRecord {
     | 'B2C_WITHDRAWAL'
     | 'B2B_TRANSFER'
     | 'C2B_DEPOSIT'
-    | 'VALTEX_DEPOSIT'
-    | 'VALTEX_WITHDRAWAL'
-    | 'VALTEX_TRANSFER'
-    | 'PAYHERO_DEPOSIT'
-    | 'PAYHERO_WITHDRAWAL'
-    | 'PAYHERO_TRANSFER'
     | 'KCB_DEPOSIT'
     | 'KCB_WITHDRAWAL'
     | 'KCB_TRANSFER';
@@ -74,12 +75,10 @@ interface MpesaTxRecord {
   phone: string;
   recipientPhone?: string;
   recipientMsisdn?: string;
-  valtexAccountId?: string;
-  payheroChannelId?: string;
-  payheroExternalRef?: string;
   transferRail?: 'mobile' | 'paybill' | 'till' | 'bank';
   kcbAction?: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER';
   kcbTransferRail?: 'kcb_account' | 'paybill_522522' | 'kcb_vooma' | 'pesalink';
+  kcbUpstreamProvider?: 'KCB_BUNI' | 'DARAJA_STK' | 'DARAJA_B2B';
   kcbAccountNumber?: string;
   kcbAccountName?: string;
   partyB?: string;
@@ -94,11 +93,8 @@ interface MpesaTxRecord {
     | 'SAFARICOM_B2C_CALLBACK'
     | 'SAFARICOM_B2B_CALLBACK'
     | 'SAFARICOM_STK_CALLBACK'
+    | 'SAFARICOM_C2B_CALLBACK'
     | 'SAFARICOM_TX_STATUS_CALLBACK'
-    | 'VALTEX_CALLBACK'
-    | 'VALTEX_API'
-    | 'PAYHERO_CALLBACK'
-    | 'PAYHERO_API'
     | 'KCB_CALLBACK'
     | 'KCB_BUNI_API';
   resultCode?: string | number;
@@ -110,13 +106,90 @@ interface MpesaTxRecord {
   b2cUtilityBalance?: number;
   b2cWorkingBalance?: number;
   safaricomConfirmationText?: string;
+  lastProbeError?: string;
+  waitingReasons?: string[];
+  lifecycleEvents?: KcbLifecycleEvent[];
   createdAt: number;
   updatedAt: number;
 }
 
-const mpesaTransactions = new Map<string, MpesaTxRecord>();
-const originatorToPrimaryId = new Map<string, string>();
-const statusQueryToTxId = new Map<string, string>();
+type KcbLifecycleStage = 'INITIATED' | 'PROCESSING' | 'COMPLETED' | 'REJECTED';
+
+interface KcbLifecycleEvent {
+  id: string;
+  stage: KcbLifecycleStage;
+  label: string;
+  detail?: string;
+  source?: string;
+  timestamp: number;
+}
+
+const CASHIER_STATE_DIR = path.resolve(__dirname, '.data');
+const CASHIER_STATE_FILE = path.resolve(CASHIER_STATE_DIR, 'cashier-state.json');
+let isHydratingCashierState = true;
+let cashierStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flushCashierStateToDiskSync() {
+  if (isHydratingCashierState) return;
+  try {
+    fs.mkdirSync(CASHIER_STATE_DIR, { recursive: true });
+    const sortedTxs = Array.from(mpesaTransactions.values())
+      .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))
+      .slice(0, 500);
+    const activeTxIds = new Set(sortedTxs.map((t) => t.id));
+    const originatorEntries = Array.from(originatorToPrimaryId.entries()).filter(([, primaryId]) =>
+      activeTxIds.has(primaryId)
+    );
+    const statusQueryEntries = Array.from(statusQueryToTxId.entries())
+      .filter(([, txId]) => activeTxIds.has(txId))
+      .slice(-500);
+    const snapshot = {
+      version: 1,
+      savedAt: Date.now(),
+      transactions: sortedTxs,
+      originatorToPrimaryId: originatorEntries,
+      statusQueryToTxId: statusQueryEntries,
+      diagnostics: cashierDiagnosticLogs.slice(0, 80),
+      webhooks: incomingWebhookCallbacks.slice(0, 50),
+    };
+    const tmpFile = `${CASHIER_STATE_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(snapshot, null, 2), 'utf8');
+    fs.renameSync(tmpFile, CASHIER_STATE_FILE);
+  } catch {
+    // ignore disk persistence failures on read-only FS
+  }
+}
+
+function scheduleCashierStateSave() {
+  if (isHydratingCashierState) return;
+  if (cashierStateSaveTimer) return;
+  cashierStateSaveTimer = setTimeout(() => {
+    cashierStateSaveTimer = null;
+    flushCashierStateToDiskSync();
+  }, 200);
+}
+
+class PersistedMap<K, V> extends Map<K, V> {
+  override set(key: K, value: V): this {
+    super.set(key, value);
+    scheduleCashierStateSave();
+    return this;
+  }
+  override delete(key: K): boolean {
+    const res = super.delete(key);
+    if (res) scheduleCashierStateSave();
+    return res;
+  }
+  override clear(): void {
+    const hadEntries = this.size > 0;
+    super.clear();
+    if (hadEntries) scheduleCashierStateSave();
+  }
+}
+
+const mpesaTransactions = new PersistedMap<string, MpesaTxRecord>();
+const originatorToPrimaryId = new PersistedMap<string, string>();
+const statusQueryToTxId = new PersistedMap<string, string>();
 const txLastStatusProbeAt = new Map<string, number>();
 const mpesaSseClients = new Set<Response>();
 
@@ -130,6 +203,34 @@ function broadcastMpesaTxUpdate(tx: MpesaTxRecord) {
       mpesaSseClients.delete(client);
     }
   }
+}
+
+function appendTxLifecycleEvent(
+  tx: MpesaTxRecord,
+  stage: KcbLifecycleStage,
+  label: string,
+  detail?: string,
+  source?: string,
+  timestamp?: number
+): boolean {
+  const list = Array.isArray(tx.lifecycleEvents) ? tx.lifecycleEvents : [];
+  const last = list[list.length - 1];
+  const normalizedDetail = detail ? String(detail).trim() : undefined;
+  if (last && last.stage === stage && last.label === label && (last.detail || undefined) === normalizedDetail) {
+    return false;
+  }
+  const ts = typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : Date.now();
+  const nextEvent: KcbLifecycleEvent = {
+    id: `ev-${stage.toLowerCase()}-${list.length + 1}-${ts}`,
+    stage,
+    label,
+    ...(normalizedDetail ? { detail: normalizedDetail } : {}),
+    ...(source ? { source } : {}),
+    timestamp: ts,
+  };
+  tx.lifecycleEvents = [...list, nextEvent];
+  tx.updatedAt = Math.max(tx.updatedAt || 0, ts);
+  return true;
 }
 
 function isPreviewAuthGatedUrl(url: string): boolean {
@@ -316,25 +417,87 @@ async function probeDarajaTransactionStatus(
   if (!prodCfg.b2cConfigured || !publicBase || (!tx.originatorConversationId && !tx.mpesaReceipt)) return null;
   txLastStatusProbeAt.set(tx.id, Date.now());
   try {
-    const { res, data } = await darajaPostJson(prodCfg, `${prodCfg.baseUrl}/mpesa/transactionstatus/v1/query`, {
+    const primaryPartyA =
+      tx.type === 'STK_DEPOSIT' || tx.type === 'KCB_DEPOSIT'
+        ? prodCfg.shortcode
+        : tx.type === 'B2B_TRANSFER' || tx.type === 'KCB_TRANSFER' || tx.type === 'KCB_WITHDRAWAL'
+        ? prodCfg.b2bShortcode || prodCfg.storeNumber || prodCfg.shortcode
+        : prodCfg.b2cShortcode || prodCfg.storeNumber || prodCfg.shortcode;
+
+    const buildBody = (partyA: string) => ({
       Initiator: prodCfg.initiatorName,
       SecurityCredential: prodCfg.securityCredential,
       CommandID: 'TransactionStatusQuery',
       TransactionID: tx.mpesaReceipt || undefined,
       OriginalConversationID: tx.originatorConversationId || undefined,
-      PartyA: prodCfg.b2cShortcode || prodCfg.shortcode,
+      PartyA: partyA,
       IdentifierType: '4',
       ResultURL: `${publicBase}/api/mpesa/tx-status-result`,
       QueueTimeOutURL: `${publicBase}/api/mpesa/tx-status-timeout`,
       Remarks: 'nderiskool Safaricom Production Payment Result Verification',
       Occasion: 'CashierVerify',
     });
+
+    let { res, data } = await darajaPostJson(prodCfg, `${prodCfg.baseUrl}/mpesa/transactionstatus/v1/query`, buildBody(primaryPartyA));
+    const errText = String(data.errorMessage || data.ResponseDescription || '');
+    if (
+      (!res.ok || String(data.ResponseCode || '') !== '0') &&
+      primaryPartyA === prodCfg.tillNumber &&
+      prodCfg.storeNumber &&
+      prodCfg.storeNumber !== prodCfg.tillNumber &&
+      /partya|shortcode|initiator|invalid|exist/i.test(errText)
+    ) {
+      const retry = await darajaPostJson(
+        prodCfg,
+        `${prodCfg.baseUrl}/mpesa/transactionstatus/v1/query`,
+        buildBody(prodCfg.storeNumber)
+      );
+      res = retry.res;
+      data = retry.data;
+    }
+
     if (res.ok && String(data.ResponseCode || '') === '0') {
       if (data.ConversationID) statusQueryToTxId.set(String(data.ConversationID), tx.id);
       if (data.OriginatorConversationID) statusQueryToTxId.set(String(data.OriginatorConversationID), tx.id);
+      if (isPreviewAuthGatedUrl(publicBase)) {
+        const gatedMsg = `Safaricom accepted TransactionStatusQuery (${String(
+          data.ConversationID || tx.id
+        )}), but ResultURL (${publicBase}/api/mpesa/tx-status-result) is auth-gated — Safaricom cannot deliver the confirmation callback until MPESA_CALLBACK_BASE_URL is a public HTTPS domain.`;
+        if (tx.lastProbeError !== gatedMsg) {
+          tx.lastProbeError = gatedMsg;
+          tx.updatedAt = Date.now();
+          mpesaTransactions.set(tx.id, tx);
+          broadcastMpesaTxUpdate(tx);
+        }
+      }
+    } else {
+      const errCode = data?.errorCode ? `${String(data.errorCode)}: ` : '';
+      const errMsg = String(
+        data?.errorMessage || data?.ResponseDescription || `Daraja TransactionStatusQuery HTTP ${res.status}`
+      );
+      const probeSummary = `Safaricom TransactionStatusQuery (${primaryPartyA}) failed — ${errCode}${errMsg}`;
+      tx.lastProbeError = probeSummary;
+      appendTxLifecycleEvent(tx, 'PROCESSING', 'Safaricom Status Probe Error', probeSummary, 'SAFARICOM_TX_STATUS');
+      tx.updatedAt = Date.now();
+      mpesaTransactions.set(tx.id, tx);
+      broadcastMpesaTxUpdate(tx);
+      recordCashierDiagnostic({
+        channel: tx.type.startsWith('KCB_') ? 'KCB_BANK' : 'MPESA_B2B',
+        method: 'POST',
+        endpoint: '/mpesa/transactionstatus/v1/query',
+        httpStatus: res.status || 502,
+        outcome: 'WARNING',
+        reference: tx.id,
+        summary: probeSummary,
+        responsePayload: data,
+      });
     }
     return { res, data };
-  } catch {
+  } catch (err: any) {
+    const netMsg = `Safaricom TransactionStatusQuery failed: ${err?.message || 'network timeout'}`;
+    tx.lastProbeError = netMsg;
+    tx.updatedAt = Date.now();
+    mpesaTransactions.set(tx.id, tx);
     return null;
   }
 }
@@ -359,9 +522,6 @@ function scheduleSafaricomStatusProbes(
 
 type ServerDiagChannel =
   | 'P2P'
-  | 'D_CASH'
-  | 'VALTEX'
-  | 'PAYHERO'
   | 'KCB_BANK'
   | 'MPESA_B2C'
   | 'MPESA_B2B'
@@ -397,6 +557,7 @@ function recordCashierDiagnostic(entry: Omit<ServerCashierDiagnosticLog, 'id' | 
   if (cashierDiagnosticLogs.length > 80) {
     cashierDiagnosticLogs.length = 80;
   }
+  scheduleCashierStateSave();
 }
 
 type ServerWebhookCallbackKind =
@@ -409,9 +570,6 @@ type ServerWebhookCallbackKind =
   | 'MPESA_C2B_CONFIRMATION'
   | 'MPESA_BALANCE_RESULT'
   | 'MPESA_TX_STATUS_RESULT'
-  | 'DCASH_CALLBACK'
-  | 'VALTEX_CALLBACK'
-  | 'PAYHERO_CALLBACK'
   | 'KCB_CALLBACK';
 
 interface ServerWebhookCallbackEntry {
@@ -472,8 +630,102 @@ function recordIncomingWebhook(
   if (incomingWebhookCallbacks.length > 50) {
     incomingWebhookCallbacks.length = 50;
   }
+  scheduleCashierStateSave();
   return entry;
 }
+
+function hydratePersistedCashierState() {
+  try {
+    if (fs.existsSync(CASHIER_STATE_FILE)) {
+      const raw = fs.readFileSync(CASHIER_STATE_FILE, 'utf8').trim();
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          transactions?: MpesaTxRecord[];
+          originatorToPrimaryId?: Array<[string, string]>;
+          statusQueryToTxId?: Array<[string, string]>;
+          diagnostics?: ServerCashierDiagnosticLog[];
+          webhooks?: ServerWebhookCallbackEntry[];
+        };
+        const legacyTxTypeSet = new Set([
+          'VALTEX_DEPOSIT',
+          'VALTEX_WITHDRAWAL',
+          'VALTEX_TRANSFER',
+          'PAYHERO_DEPOSIT',
+          'PAYHERO_WITHDRAWAL',
+          'PAYHERO_TRANSFER',
+        ]);
+        const legacyChannelSet = new Set(['D_CASH', 'VALTEX', 'PAYHERO']);
+        const legacyWebhookSet = new Set(['DCASH_CALLBACK', 'VALTEX_CALLBACK', 'PAYHERO_CALLBACK']);
+        const removedTxIds = new Set<string>();
+        if (Array.isArray(parsed.transactions)) {
+          for (const tx of parsed.transactions) {
+            if (tx && typeof tx.id === 'string' && tx.id) {
+              const rawType = String((tx as unknown as { type?: unknown }).type || '');
+              const rawProvider = String((tx as unknown as { kcbUpstreamProvider?: unknown }).kcbUpstreamProvider || '');
+              if (legacyTxTypeSet.has(rawType) || tx.id.startsWith('DCASH-') || rawProvider === 'PAYHERO') {
+                removedTxIds.add(tx.id);
+                continue;
+              }
+              mpesaTransactions.set(tx.id, tx);
+            }
+          }
+        }
+        if (Array.isArray(parsed.originatorToPrimaryId)) {
+          for (const pair of parsed.originatorToPrimaryId) {
+            if (
+              Array.isArray(pair) &&
+              typeof pair[0] === 'string' &&
+              typeof pair[1] === 'string' &&
+              !removedTxIds.has(pair[1]) &&
+              mpesaTransactions.has(pair[1])
+            ) {
+              originatorToPrimaryId.set(pair[0], pair[1]);
+            }
+          }
+        }
+        if (Array.isArray(parsed.statusQueryToTxId)) {
+          for (const pair of parsed.statusQueryToTxId) {
+            if (
+              Array.isArray(pair) &&
+              typeof pair[0] === 'string' &&
+              typeof pair[1] === 'string' &&
+              !removedTxIds.has(pair[1]) &&
+              mpesaTransactions.has(pair[1])
+            ) {
+              statusQueryToTxId.set(pair[0], pair[1]);
+            }
+          }
+        }
+        if (Array.isArray(parsed.diagnostics)) {
+          const validDiags = parsed.diagnostics.filter(
+            (d) => d && !legacyChannelSet.has(String((d as unknown as { channel?: unknown }).channel || ''))
+          );
+          cashierDiagnosticLogs.push(...validDiags.slice(0, 80));
+        }
+        if (Array.isArray(parsed.webhooks)) {
+          const validWebhooks = parsed.webhooks.filter(
+            (w) => w && !legacyWebhookSet.has(String((w as unknown as { kind?: unknown }).kind || ''))
+          );
+          incomingWebhookCallbacks.push(...validWebhooks.slice(0, 50));
+        }
+      }
+    }
+  } catch {
+    // start cleanly if persisted state is missing or corrupt
+  } finally {
+    isHydratingCashierState = false;
+  }
+}
+
+hydratePersistedCashierState();
+process.once('SIGINT', () => {
+  flushCashierStateToDiskSync();
+  process.exit(0);
+});
+process.once('SIGTERM', () => {
+  flushCashierStateToDiskSync();
+  process.exit(0);
+});
 
 function normalizePemCertificate(rawCert: string): string {
   const trimmed = rawCert.trim();
@@ -544,14 +796,15 @@ function normalizeCallbackBaseUrlInput(raw?: string): string {
       return '';
     }
   }
-  val = val.replace(/\/api\/(?:mpesa|kcb|payhero|valtex|dcash)(?:\/.*)?$/i, '');
+  val = val.replace(/\/api\/(?:mpesa|kcb)(?:\/.*)?$/i, '');
   val = val.replace(/\/+$/, '');
   try {
     const parsed = new URL(val);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
     const host = parsed.hostname.toLowerCase();
+    const isLocal = host === 'localhost' || host === '127.0.0.1';
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)) return '';
     if (!host || /^0\./.test(host) || (/^\d+$/.test(host) && host !== '127.0.0.1')) return '';
-    if (host !== 'localhost' && host !== '127.0.0.1' && !host.includes('.')) return '';
+    if (!isLocal && !host.includes('.')) return '';
     if (
       host === 'your-public-deployed-url.run.app' ||
       host === 'example.com' ||
@@ -567,6 +820,17 @@ function normalizeCallbackBaseUrlInput(raw?: string): string {
   }
 }
 
+function describeInvalidCallbackUrlReason(raw: string): string {
+  const val = cleanEnvVar(raw).trim();
+  if (!val) {
+    return 'No valid public https:// callback base URL is configured.';
+  }
+  if (/^http:\/\//i.test(val) && !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(val)) {
+    return `MPESA_CALLBACK_BASE_URL ("${val}") uses plain http:// instead of https:// — Safaricom Daraja Production and KCB Buni reject non-HTTPS callback URLs, and "${val.replace(/^http:\/\//i, '')}" must be a real public DNS domain (e.g. https://api.nderiskool.com) forwarding to this backend.`;
+  }
+  return `MPESA_CALLBACK_BASE_URL ("${val}") is not a valid public https:// domain URL.`;
+}
+
 const ALLOWED_NON_SECRET_OVERRIDES = new Set([
   'MPESA_CALLBACK_BASE_URL',
   'MPESA_ENV',
@@ -579,7 +843,8 @@ const ALLOWED_NON_SECRET_OVERRIDES = new Set([
   'MPESA_B2B_SHORTCODE',
   'MPESA_B2B_COMMAND_ID',
   'KCB_BUNI_BASE_URL',
-  'PAYHERO_API_URL',
+  'KCB_BUNI_ENV',
+  'KCB_PAYBILL',
 ]);
 
 let runtimeMpesaCallbackBaseUrl = '';
@@ -737,7 +1002,10 @@ function getDarajaConfig(options?: { forceProduction?: boolean }) {
   const isInvalidB2cShortcode = Boolean(rawB2cShortcode && !isValidDarajaShortcode(rawB2cShortcode));
   const b2cShortcode = rawB2cShortcode && !isInvalidB2cShortcode ? rawB2cShortcode : storeNumber || shortcode;
   const isB2bPhoneInsteadOfShortcode = Boolean(rawB2bShortcode && !isValidDarajaShortcode(rawB2bShortcode));
-  const b2bShortcode = rawB2bShortcode && !isB2bPhoneInsteadOfShortcode ? rawB2bShortcode : b2cShortcode || shortcode;
+  const b2bShortcode =
+    rawB2bShortcode && !isB2bPhoneInsteadOfShortcode
+      ? rawB2bShortcode
+      : storeNumber || (b2cShortcode !== tillNumber ? b2cShortcode : '') || b2cShortcode || shortcode;
   const passkey = cleanEnvVar(process.env.MPESA_PASSKEY);
   const initiatorName = cleanEnvVar(process.env.MPESA_INITIATOR_NAME);
   const initiatorPassword = cleanEnvVar(process.env.MPESA_INITIATOR_PASSWORD);
@@ -777,12 +1045,17 @@ function getDarajaConfig(options?: { forceProduction?: boolean }) {
   }
   if (invalidEnvCallbackBaseUrl && !runtimeMpesaCallbackBaseUrl) {
     warnings.push(
-      `MPESA_CALLBACK_BASE_URL in Secrets ("${rawEnvCallbackBaseUrl}") is not a valid https:// domain URL. Save a valid public https:// callback base URL below or update MPESA_CALLBACK_BASE_URL in Secrets.`
+      `${describeInvalidCallbackUrlReason(rawEnvCallbackBaseUrl)} Save a valid public https:// callback base URL or update MPESA_CALLBACK_BASE_URL in Secrets.`
     );
   }
   if (env === 'production' && (shortcode === '174379' || b2cShortcode === '174379')) {
     warnings.push(
       'Shortcode "174379" is a Safaricom Sandbox test Paybill. Update MPESA_SHORTCODE / MPESA_B2C_SHORTCODE to your live Production Paybill/B2C Shortcode in Secrets for real M-Pesa payouts.'
+    );
+  }
+  if (b2cShortcode === tillNumber && storeNumber && storeNumber !== tillNumber) {
+    warnings.push(
+      `MPESA_B2C_SHORTCODE ("${b2cShortcode}") matches Buy Goods Till #${tillNumber}; Safaricom B2C normally uses Head Office/Store #${storeNumber} as PartyA (auto-fallback enabled if rejected).`
     );
   }
   if (rawCommandId && !VALID_B2C_COMMANDS.has(rawCommandId)) {
@@ -1700,7 +1973,11 @@ async function startServer() {
       : [];
 
     const allStkRecords = Array.from(mpesaTransactions.values())
-      .filter((tx) => tx.type === 'STK_DEPOSIT')
+      .filter(
+        (tx) =>
+          tx.type === 'STK_DEPOSIT' ||
+          (tx.type === 'KCB_DEPOSIT' && tx.kcbUpstreamProvider === 'DARAJA_STK' && tx.id.startsWith('ws_CO_'))
+      )
       .sort((a, b) => b.createdAt - a.createdAt);
 
     const idsToQuery = new Set<string>(requestedIds);
@@ -1748,17 +2025,28 @@ async function startServer() {
             const nextStatus: MpesaTxRecord['status'] = strictRes.isSuccess ? 'COMPLETED' : 'REJECTED';
 
             if (existing) {
-              existing.status = nextStatus;
-              existing.callbackVerified = true;
-              existing.verificationSource = 'SAFARICOM_STK_CALLBACK';
-              existing.resultCode = qData.ResultCode;
-              existing.resultDesc = rDesc;
-              existing.updatedAt = Date.now();
-              if (!existing.mpesaReceipt && strictRes.isSuccess) {
-                existing.mpesaReceipt = checkoutId;
+              if (existing.type === 'KCB_DEPOSIT') {
+                applyKcbVerificationPayload(existing, {
+                  statusRaw: strictRes.isSuccess ? 'SUCCESS' : 'FAILED',
+                  resultCode: qData.ResultCode,
+                  receipt: strictRes.isSuccess ? existing.mpesaReceipt || existing.id : undefined,
+                  message: rDesc,
+                  amount: existing.kesAmount,
+                  source: 'KCB_CALLBACK',
+                });
+              } else {
+                existing.status = nextStatus;
+                existing.callbackVerified = true;
+                existing.verificationSource = 'SAFARICOM_STK_CALLBACK';
+                existing.resultCode = qData.ResultCode;
+                existing.resultDesc = rDesc;
+                existing.updatedAt = Date.now();
+                if (!existing.mpesaReceipt && strictRes.isSuccess) {
+                  existing.mpesaReceipt = checkoutId;
+                }
+                mpesaTransactions.set(existing.id, existing);
+                broadcastMpesaTxUpdate(existing);
               }
-              mpesaTransactions.set(existing.id, existing);
-              broadcastMpesaTxUpdate(existing);
             } else {
               const newRec: MpesaTxRecord = {
                 id: checkoutId,
@@ -1782,8 +2070,16 @@ async function startServer() {
           } else if (qData?.errorCode === '500.001.1001') {
             if (existing) {
               existing.resultDesc = String(qData.errorMessage || 'Transaction is still being processed by Safaricom.');
+              appendTxLifecycleEvent(
+                existing,
+                'PROCESSING',
+                'Safaricom STK Processing',
+                existing.resultDesc,
+                'SAFARICOM_STK_QUERY'
+              );
               existing.updatedAt = Date.now();
               mpesaTransactions.set(existing.id, existing);
+              broadcastMpesaTxUpdate(existing);
             }
           } else if (!qRes.ok && qData?.errorMessage) {
             stkWarnings.push(`${checkoutId}: ${String(qData.errorMessage)}`);
@@ -1798,11 +2094,15 @@ async function startServer() {
 
     // Strictly query Safaricom Production TransactionStatusQuery for pending withdrawals; NEVER fabricate COMPLETED status without a real Safaricom result
     const withdrawalCfg = getWithdrawalDarajaConfig();
+    const isDarajaSyncOutbound = (tx: MpesaTxRecord) =>
+      tx.type === 'B2C_WITHDRAWAL' ||
+      tx.type === 'B2B_TRANSFER' ||
+      ((tx.type === 'KCB_WITHDRAWAL' || tx.type === 'KCB_TRANSFER') && tx.kcbUpstreamProvider === 'DARAJA_B2B');
+
     const pendingWithdrawalRecords = Array.from(mpesaTransactions.values()).filter(
       (tx) =>
         tx.status === 'PENDING' &&
-        (tx.type === 'B2C_WITHDRAWAL' || tx.type === 'B2B_TRANSFER') &&
-        !tx.id.startsWith('DCASH-') &&
+        isDarajaSyncOutbound(tx) &&
         (requestedWithdrawalIds.length === 0 ||
           requestedWithdrawalIds.includes(tx.id) ||
           (tx.originatorConversationId && requestedWithdrawalIds.includes(tx.originatorConversationId)))
@@ -1819,11 +2119,15 @@ async function startServer() {
     }
 
     const updatedStkRecords = Array.from(mpesaTransactions.values())
-      .filter((tx) => tx.type === 'STK_DEPOSIT')
+      .filter(
+        (tx) =>
+          tx.type === 'STK_DEPOSIT' ||
+          (tx.type === 'KCB_DEPOSIT' && tx.kcbUpstreamProvider === 'DARAJA_STK')
+      )
       .sort((a, b) => b.updatedAt - a.updatedAt);
 
     const updatedB2cRecords = Array.from(mpesaTransactions.values())
-      .filter((tx) => tx.type === 'B2C_WITHDRAWAL' || tx.type === 'B2B_TRANSFER')
+      .filter(isDarajaSyncOutbound)
       .sort((a, b) => b.updatedAt - a.updatedAt);
 
     const confirmedTransactions = updatedStkRecords.filter((t) => t.status === 'COMPLETED' && t.callbackVerified !== false);
@@ -1976,30 +2280,90 @@ async function startServer() {
         Occasion: 'DerivWithdrawal',
       };
 
+      const isProductAuthReject = (status: number, data: Record<string, any>) =>
+        status === 404 ||
+        status === 401 ||
+        status === 403 ||
+        String(data?.errorCode || '') === '401.002.01' ||
+        /invalid access token/i.test(String(data?.errorMessage || ''));
+
+      const formatB2cRejection = (rawErr: string, data: Record<string, any>, partyAUsed: string) => {
+        const errCode = String(data?.errorCode || '');
+        if (errCode === '401.002.01' || /invalid access token/i.test(rawErr)) {
+          return `Safaricom Daraja rejected B2C on Shortcode ${partyAUsed} (${errCode || '401'}: ${rawErr}). Your OAuth credentials work for STK/Queries, which means this Production App is not yet subscribed/approved for Business To Customer (B2C) v1/v3 on developer.safaricom.co.ke or B2C Utility float is not linked.`;
+        }
+        return rawErr;
+      };
+
+      const candidatePartyAs = Array.from(
+        new Set(
+          !requestedB2cShortcode &&
+            resolvedB2cShortcode === cfg.tillNumber &&
+            cfg.storeNumber &&
+            cfg.storeNumber !== cfg.tillNumber
+            ? [cfg.storeNumber, resolvedB2cShortcode]
+            : [
+                resolvedB2cShortcode,
+                ...(cfg.storeNumber && cfg.storeNumber !== resolvedB2cShortcode ? [cfg.storeNumber] : []),
+              ]
+        )
+      );
+
+      let activeB2cPartyA = candidatePartyAs[0] || resolvedB2cShortcode;
       let b2cEndpoint = primaryB2cEndpoint;
-      let { res: b2cRes, data: b2cData } = await darajaPostJson(cfg, b2cEndpoint, b2cPayload);
-      if (b2cRes.status === 404) {
+      let { res: b2cRes, data: b2cData } = await darajaPostJson(cfg, b2cEndpoint, {
+        ...b2cPayload,
+        PartyA: activeB2cPartyA,
+      });
+
+      if ((!b2cRes.ok || String(b2cData.ResponseCode || '') !== '0') && isProductAuthReject(b2cRes.status, b2cData)) {
         b2cEndpoint = fallbackB2cEndpoint;
-        const retry = await darajaPostJson(cfg, b2cEndpoint, b2cPayload);
-        b2cRes = retry.res;
-        b2cData = retry.data;
+        const v3Try = await darajaPostJson(cfg, b2cEndpoint, {
+          ...b2cPayload,
+          PartyA: activeB2cPartyA,
+        });
+        if (v3Try.res.ok && String(v3Try.data.ResponseCode || '') === '0') {
+          b2cRes = v3Try.res;
+          b2cData = v3Try.data;
+        }
+      }
+
+      if (
+        (!b2cRes.ok || String(b2cData.ResponseCode || '') !== '0') &&
+        candidatePartyAs.length > 1
+      ) {
+        const altPartyA = candidatePartyAs[1];
+        for (const ep of [primaryB2cEndpoint, fallbackB2cEndpoint]) {
+          const retryAlt = await darajaPostJson(cfg, ep, {
+            ...b2cPayload,
+            PartyA: altPartyA,
+          });
+          if (retryAlt.res.ok && String(retryAlt.data.ResponseCode || '') === '0') {
+            activeB2cPartyA = altPartyA;
+            b2cEndpoint = ep;
+            b2cRes = retryAlt.res;
+            b2cData = retryAlt.data;
+            break;
+          }
+        }
       }
 
       if (!b2cRes.ok || String(b2cData.ResponseCode || '') !== '0') {
+        const rawErr =
+          b2cData.errorMessage ||
+          b2cData.ResponseDescription ||
+          `Daraja B2C paymentrequest rejected (HTTP ${b2cRes.status}).`;
         const payload = {
           ok: false,
           configured: true,
           status: 'REJECTED',
           b2cEndpoint,
-          partyA: resolvedB2cShortcode,
+          partyA: activeB2cPartyA,
           partyB: parsedRecipient.msisdn,
           recipientPhone: parsedRecipient.phone,
           recipientMsisdn: parsedRecipient.msisdn,
           commandId: resolvedB2cCommandId,
-          error:
-            b2cData.errorMessage ||
-            b2cData.ResponseDescription ||
-            `Daraja B2C paymentrequest rejected (HTTP ${b2cRes.status}).`,
+          error: formatB2cRejection(String(rawErr), b2cData, activeB2cPartyA),
         };
         recordCashierDiagnostic({
           channel: 'MPESA_B2C',
@@ -2054,7 +2418,7 @@ async function startServer() {
         originatorConversationId,
         recipientPhone: parsedRecipient.phone,
         recipientMsisdn: parsedRecipient.msisdn,
-        partyA: resolvedB2cShortcode,
+        partyA: activeB2cPartyA,
         partyB: parsedRecipient.msisdn,
         resultUrl,
         callbackAuthGated: isPreviewAuthGatedUrl(publicBase),
@@ -2200,16 +2564,62 @@ async function startServer() {
         b2bBody.Requester = validRequester;
       }
 
-      const { res: b2bRes, data: b2bData } = await darajaPostJson(cfg, `${cfg.baseUrl}/mpesa/b2b/v1/paymentrequest`, b2bBody);
-      if (!b2bRes.ok || String(b2bData.ResponseCode || '') !== '0') {
+      let activeB2bPartyA =
+        cfg.b2bShortcode === cfg.tillNumber && cfg.storeNumber && cfg.storeNumber !== cfg.tillNumber
+          ? cfg.storeNumber
+          : cfg.b2bShortcode;
+      const b2bEndpoints = [
+        `${cfg.baseUrl}/mpesa/b2b/v1/paymentrequest`,
+        `${cfg.baseUrl}/mpesa/b2b/v2/paymentrequest`,
+      ];
+
+      let { res: b2bRes, data: b2bData } = await darajaPostJson(cfg, b2bEndpoints[0], {
+        ...b2bBody,
+        PartyA: activeB2bPartyA,
+      });
+
+      const isB2bSuccess = (r: { ok: boolean }, d: Record<string, any>) => r.ok && String(d?.ResponseCode || '') === '0';
+      if (!isB2bSuccess(b2bRes, b2bData)) {
+        const retryPayloads: Array<{ ep: string; body: Record<string, unknown>; partyA: string }> = [];
+        if (b2bRes.status === 404 || b2bRes.status === 401 || b2bRes.status === 403 || String(b2bData?.errorCode || '') === '401.002.01') {
+          retryPayloads.push({ ep: b2bEndpoints[1], body: { ...b2bBody, PartyA: activeB2bPartyA }, partyA: activeB2bPartyA });
+        }
+        if (resolvedCommand === 'BusinessBuyGoods' && receiverIdentifierType === '2') {
+          retryPayloads.push({
+            ep: b2bEndpoints[0],
+            body: { ...b2bBody, PartyA: activeB2bPartyA, RecieverIdentifierType: '4' },
+            partyA: activeB2bPartyA,
+          });
+        }
+        if (cfg.storeNumber && cfg.storeNumber !== activeB2bPartyA) {
+          retryPayloads.push({ ep: b2bEndpoints[0], body: { ...b2bBody, PartyA: cfg.storeNumber }, partyA: cfg.storeNumber });
+        }
+        for (const attempt of retryPayloads) {
+          const retry = await darajaPostJson(cfg, attempt.ep, attempt.body);
+          if (isB2bSuccess(retry.res, retry.data)) {
+            activeB2bPartyA = attempt.partyA;
+            b2bRes = retry.res;
+            b2bData = retry.data;
+            break;
+          }
+        }
+      }
+
+      if (!isB2bSuccess(b2bRes, b2bData)) {
+        const rawErr = String(b2bData.errorMessage || b2bData.ResponseDescription || 'Daraja B2B paymentrequest rejected.');
+        const enrichedErr =
+          String(b2bData?.errorCode || '') === '401.002.01' || /invalid access token/i.test(rawErr)
+            ? `Safaricom Daraja rejected B2B Till/Paybill transfer on Shortcode ${activeB2bPartyA} (${b2bData?.errorCode || '401'}: ${rawErr}). Ensure Business To Business (B2B) API product is approved on this Production App at developer.safaricom.co.ke and MMF/Utility float is funded.`
+            : rawErr;
         const payload = {
           ok: false,
           configured: true,
           status: 'REJECTED',
+          partyA: activeB2bPartyA,
           partyB: cleanPartyB,
           commandId: resolvedCommand,
           accountReference: resolvedAccountRef,
-          error: b2bData.errorMessage || b2bData.ResponseDescription || 'Daraja B2B paymentrequest rejected.',
+          error: enrichedErr,
         };
         recordCashierDiagnostic({
           channel: 'MPESA_B2B',
@@ -2340,6 +2750,13 @@ async function startServer() {
             ? `${extractedReceipt} Confirmed: ${String(result.ResultDesc)}`
             : `${extractedReceipt} Confirmed via Safaricom Daraja B2B callback.`;
           existing.safaricomConfirmationText = existing.resultDesc;
+          appendTxLifecycleEvent(
+            existing,
+            'COMPLETED',
+            'Settlement Completed',
+            existing.safaricomConfirmationText,
+            'SAFARICOM_B2B_CALLBACK'
+          );
           outcome = 'OK';
         } else if (!strictRes.isSuccess) {
           existing.status = 'REJECTED';
@@ -2348,10 +2765,24 @@ async function startServer() {
           existing.resultCode = result.ResultCode;
           existing.mpesaReceipt = extractedReceipt;
           existing.resultDesc = result?.ResultDesc || `Safaricom Daraja B2B failed (ResultCode: ${strictRes.codeStr}).`;
+          appendTxLifecycleEvent(
+            existing,
+            'REJECTED',
+            'Transfer Rejected by Daraja B2B',
+            existing.resultDesc,
+            'SAFARICOM_B2B_CALLBACK'
+          );
           outcome = 'REJECTED';
         } else {
           existing.resultCode = result.ResultCode;
           existing.resultDesc = 'B2B callback ResultCode=0 lacked a valid Safaricom receipt or positive amount; remaining PENDING.';
+          appendTxLifecycleEvent(
+            existing,
+            'PROCESSING',
+            'Awaiting Final B2B Receipt',
+            existing.resultDesc,
+            'SAFARICOM_B2B_CALLBACK'
+          );
           outcome = 'WARNING';
         }
         existing.updatedAt = Date.now();
@@ -2404,6 +2835,7 @@ async function startServer() {
       const existing = mpesaTransactions.get(resolvedId)!;
       existing.status = 'REJECTED';
       existing.resultDesc = 'Safaricom Daraja B2B request timed out.';
+      appendTxLifecycleEvent(existing, 'REJECTED', 'B2B Queue Timed Out', existing.resultDesc, 'SAFARICOM_B2B_TIMEOUT');
       existing.updatedAt = Date.now();
       mpesaTransactions.set(existing.id, existing);
       broadcastMpesaTxUpdate(existing);
@@ -2501,6 +2933,13 @@ async function startServer() {
           existing.mpesaReceipt = extractedReceipt;
           existing.safaricomConfirmationText = liveStkConfirmationText;
           existing.resultDesc = liveStkConfirmationText;
+          appendTxLifecycleEvent(
+            existing,
+            'COMPLETED',
+            'M-Pesa STK Payment Completed',
+            liveStkConfirmationText,
+            'SAFARICOM_STK_CALLBACK'
+          );
           outcome = 'OK';
         } else if (!strictRes.isSuccess) {
           existing.status = 'REJECTED';
@@ -2508,10 +2947,24 @@ async function startServer() {
           existing.verificationSource = 'SAFARICOM_STK_CALLBACK';
           existing.resultCode = callback.ResultCode;
           existing.resultDesc = callback.ResultDesc || `Safaricom STK failed (ResultCode: ${strictRes.codeStr})`;
+          appendTxLifecycleEvent(
+            existing,
+            'REJECTED',
+            'M-Pesa STK Failed / Cancelled',
+            existing.resultDesc,
+            'SAFARICOM_STK_CALLBACK'
+          );
           outcome = 'REJECTED';
         } else {
           existing.resultCode = callback.ResultCode;
           existing.resultDesc = 'STK callback ResultCode=0 missing MpesaReceiptNumber; still PENDING.';
+          appendTxLifecycleEvent(
+            existing,
+            'PROCESSING',
+            'Awaiting Verified STK Receipt',
+            existing.resultDesc,
+            'SAFARICOM_STK_CALLBACK'
+          );
           outcome = 'WARNING';
         }
         existing.updatedAt = Date.now();
@@ -2932,13 +3385,13 @@ async function startServer() {
     }
 
     // If user entered a ConversationID / OriginatorConversationID / Bridge ID, route it properly without uppercasing case-sensitive IDs
-    const isConversationLike = /^(AG_|ws_CO_|NDK-|B2B-|DCASH-|DRV-|DP2P-)/i.test(rawTransactionId);
+    const isConversationLike = /^(AG_|ws_CO_|NDK-|B2B-|DRV-|DP2P-)/i.test(rawTransactionId);
     const localMatch =
       mpesaTransactions.get(rawTransactionId) ||
       mpesaTransactions.get(rawOriginatorId) ||
       (originatorToPrimaryId.get(rawTransactionId) ? mpesaTransactions.get(originatorToPrimaryId.get(rawTransactionId)!) : undefined);
 
-    if (localMatch && ((localMatch.status === 'COMPLETED' && localMatch.callbackVerified === true) || localMatch.id.startsWith('DCASH-'))) {
+    if (localMatch && localMatch.status === 'COMPLETED' && localMatch.callbackVerified === true) {
       return res.json({
         ok: true,
         configured: true,
@@ -2983,19 +3436,37 @@ async function startServer() {
         ? `${publicBase}/api/mpesa/tx-status-timeout`
         : 'https://example.com/api/mpesa/tx-status-timeout';
 
-      const { res: tsRes, data: tsData } = await darajaPostJson(cfg, txStatusEndpoint, {
+      const primaryPartyA =
+        localMatch && (localMatch.type === 'STK_DEPOSIT' || localMatch.type === 'KCB_DEPOSIT')
+          ? cfg.shortcode
+          : cfg.b2cShortcode || cfg.storeNumber || cfg.shortcode;
+      const buildTsBody = (partyA: string) => ({
         Initiator: cfg.initiatorName,
         SecurityCredential: cfg.securityCredential,
         CommandID: 'TransactionStatusQuery',
         TransactionID: transactionId || undefined,
         OriginalConversationID: originatorConversationId || undefined,
-        PartyA: cfg.b2cShortcode || cfg.shortcode,
+        PartyA: partyA,
         IdentifierType: '4',
         ResultURL: resultUrl,
         QueueTimeOutURL: timeoutUrl,
         Remarks: 'nderiskool Production Transaction Status Verification',
         Occasion: 'CashierVerify',
       });
+
+      let { res: tsRes, data: tsData } = await darajaPostJson(cfg, txStatusEndpoint, buildTsBody(primaryPartyA));
+      const initialTsErr = String(tsData.errorMessage || tsData.ResponseDescription || '');
+      if (
+        (!tsRes.ok || String(tsData.ResponseCode || '') !== '0') &&
+        primaryPartyA === cfg.tillNumber &&
+        cfg.storeNumber &&
+        cfg.storeNumber !== cfg.tillNumber &&
+        /partya|shortcode|initiator|invalid|exist/i.test(initialTsErr)
+      ) {
+        const retryTs = await darajaPostJson(cfg, txStatusEndpoint, buildTsBody(cfg.storeNumber));
+        tsRes = retryTs.res;
+        tsData = retryTs.data;
+      }
 
       if (!tsRes.ok || String(tsData.ResponseCode || '') !== '0') {
         const payload = {
@@ -3145,6 +3616,13 @@ async function startServer() {
         targetTx.mpesaReceipt = extractedReceipt;
         targetTx.safaricomConfirmationText = liveStatusConfirmationText;
         targetTx.resultDesc = liveStatusConfirmationText;
+        appendTxLifecycleEvent(
+          targetTx,
+          'COMPLETED',
+          'Transaction Status Verified',
+          liveStatusConfirmationText,
+          'SAFARICOM_TX_STATUS_CALLBACK'
+        );
         diagOutcome = 'OK';
       } else if (!strictRes.isSuccess || txStatusIndicatesFailed || recipientMismatch) {
         targetTx.status = 'REJECTED';
@@ -3158,11 +3636,25 @@ async function startServer() {
           : result?.ResultDesc
           ? String(result.ResultDesc)
           : `Safaricom Transaction Status failed (ResultCode: ${strictRes.codeStr}).`;
+        appendTxLifecycleEvent(
+          targetTx,
+          'REJECTED',
+          'Transaction Rejected',
+          targetTx.resultDesc,
+          'SAFARICOM_TX_STATUS_CALLBACK'
+        );
         diagOutcome = 'REJECTED';
       } else {
         targetTx.resultDesc = result?.ResultDesc
           ? `${String(result.ResultDesc)} (awaiting Completed TransactionStatus & receipt)`
           : 'TransactionStatus callback lacked final Completed receipt; staying PENDING.';
+        appendTxLifecycleEvent(
+          targetTx,
+          'PROCESSING',
+          'Gateway Processing Update',
+          targetTx.resultDesc,
+          'SAFARICOM_TX_STATUS_CALLBACK'
+        );
         diagOutcome = 'WARNING';
       }
 
@@ -3330,7 +3822,7 @@ async function startServer() {
     const msisdn = String(body.MSISDN || '');
     const billRef = body.BillRefNumber ? String(body.BillRefNumber) : undefined;
 
-    mpesaTransactions.set(transId, {
+    const c2bRecord: MpesaTxRecord = {
       id: transId,
       type: 'C2B_DEPOSIT',
       phone: msisdn,
@@ -3339,11 +3831,16 @@ async function startServer() {
       kesAmount: amountKes,
       loginId: billRef,
       status: 'COMPLETED',
+      callbackVerified: true,
+      verificationSource: 'SAFARICOM_C2B_CALLBACK',
+      resultCode: 0,
       mpesaReceipt: transId,
       resultDesc: `Safaricom C2B Payment confirmed (${transId}) · Acc: ${billRef || 'N/A'}`,
       createdAt: Date.now(),
       updatedAt: Date.now(),
-    });
+    };
+    mpesaTransactions.set(transId, c2bRecord);
+    broadcastMpesaTxUpdate(c2bRecord);
 
     const rawEntry = recordIncomingWebhook(req as Request & { rawBody?: string }, {
       kind: 'MPESA_C2B_CONFIRMATION',
@@ -3474,7 +3971,7 @@ async function startServer() {
   app.post('/api/mpesa/reversal-result', (req, res) => {
     const result = req.body?.Result;
     const convId = result?.ConversationID ? String(result.ConversationID) : undefined;
-    const strictRes = extractStrictDarajaResultCode(result?.ResultCode);
+    const strictRes = extractStrictDarajaResultCode(result);
     const rawEntry = recordIncomingWebhook(req as Request & { rawBody?: string }, {
       kind: 'MPESA_TX_STATUS_RESULT',
       endpoint: '/api/mpesa/reversal-result',
@@ -3648,8 +4145,9 @@ async function startServer() {
     });
   });
 
-  app.get('/api/mpesa/tx/:id', (req, res) => {
-    const tx = mpesaTransactions.get(req.params.id);
+  app.get('/api/mpesa/tx/:id', async (req, res) => {
+    const mappedId = originatorToPrimaryId.get(req.params.id);
+    const tx = mpesaTransactions.get(req.params.id) || (mappedId ? mpesaTransactions.get(mappedId) : undefined);
     if (!tx) {
       return res.status(404).json({ ok: false, error: 'Transaction not found.' });
     }
@@ -3657,18 +4155,77 @@ async function startServer() {
     const shouldProbe = req.query.probe === '1' || req.query.probe === 'true';
     const now = Date.now();
     const lastProbe = txLastStatusProbeAt.get(tx.id) || 0;
-    if (
-      shouldProbe &&
-      tx.status === 'PENDING' &&
-      (tx.type === 'B2C_WITHDRAWAL' || tx.type === 'B2B_TRANSFER') &&
-      (tx.originatorConversationId || tx.mpesaReceipt) &&
-      now - tx.createdAt >= 3500 &&
-      now - lastProbe >= 5000
-    ) {
-      const cfg = getWithdrawalDarajaConfig();
-      const publicBase = resolvePublicBaseUrl(req, cfg.appUrl, cfg.callbackBaseUrl);
-      if (cfg.b2cConfigured && publicBase) {
-        probeDarajaTransactionStatus(tx, cfg, publicBase).catch(() => {});
+    if (shouldProbe && tx.status === 'PENDING' && now - tx.createdAt >= 3500 && now - lastProbe >= 5000) {
+      if (
+        (tx.type === 'B2C_WITHDRAWAL' || tx.type === 'B2B_TRANSFER' || tx.kcbUpstreamProvider === 'DARAJA_B2B') &&
+        (tx.originatorConversationId || tx.mpesaReceipt)
+      ) {
+        const cfg = getWithdrawalDarajaConfig();
+        const publicBase = resolvePublicBaseUrl(req, cfg.appUrl, cfg.callbackBaseUrl);
+        if (cfg.b2cConfigured && publicBase) {
+          probeDarajaTransactionStatus(tx, cfg, publicBase).catch(() => {});
+        }
+      } else if (
+        (tx.type === 'STK_DEPOSIT' || tx.kcbUpstreamProvider === 'DARAJA_STK') &&
+        tx.id.startsWith('ws_CO_')
+      ) {
+        const cfg = getDarajaConfig();
+        if (cfg.stkConfigured) {
+          txLastStatusProbeAt.set(tx.id, now);
+          try {
+            const timestamp = getDarajaTimestamp();
+            const password = Buffer.from(`${cfg.shortcode}${cfg.passkey}${timestamp}`).toString('base64');
+            const { res: qRes, data: qData } = await darajaPostJson(
+              cfg,
+              `${cfg.baseUrl}/mpesa/stkpushquery/v1/query`,
+              {
+                BusinessShortCode: cfg.shortcode,
+                Password: password,
+                Timestamp: timestamp,
+                CheckoutRequestID: tx.id,
+              }
+            );
+            const strictRes = extractStrictDarajaResultCode(qData);
+            if (qRes.ok && strictRes.hasCode) {
+              if (tx.type === 'KCB_DEPOSIT') {
+                applyKcbVerificationPayload(tx, {
+                  statusRaw: strictRes.isSuccess ? 'SUCCESS' : 'FAILED',
+                  resultCode: qData.ResultCode,
+                  receipt: strictRes.isSuccess ? tx.id : undefined,
+                  message: qData.ResultDesc ? String(qData.ResultDesc) : undefined,
+                  amount: tx.kesAmount,
+                  source: 'KCB_CALLBACK',
+                });
+              } else {
+                tx.status = strictRes.isSuccess ? 'COMPLETED' : 'REJECTED';
+                tx.callbackVerified = true;
+                tx.verificationSource = 'SAFARICOM_STK_CALLBACK';
+                tx.resultCode = qData.ResultCode;
+                tx.resultDesc = qData.ResultDesc
+                  ? String(qData.ResultDesc)
+                  : strictRes.isSuccess
+                  ? `${tx.id} Confirmed via Safaricom STK Push Query.`
+                  : 'Safaricom STK payment did not complete.';
+                if (strictRes.isSuccess && !tx.mpesaReceipt) {
+                  tx.mpesaReceipt = tx.id;
+                }
+                tx.updatedAt = Date.now();
+                mpesaTransactions.set(tx.id, tx);
+                broadcastMpesaTxUpdate(tx);
+              }
+            }
+          } catch {
+            // keep pending
+          }
+        }
+      }
+    }
+
+    if (isKcbTxType(tx.type)) {
+      if (tx.status === 'PENDING') {
+        tx.waitingReasons = buildKcbWaitingReasons(getKcbConfig(req), tx);
+      } else {
+        tx.waitingReasons = [];
       }
     }
 
@@ -3692,34 +4249,19 @@ async function startServer() {
       (originatorToPrimaryId.get(id) ? mpesaTransactions.get(originatorToPrimaryId.get(id)!) : undefined);
 
     if (existing) {
-      if (!existing.id.startsWith('DCASH-')) {
-        if (existing.status === 'COMPLETED' && existing.callbackVerified === true) {
-          return res.json({ ok: true, transaction: existing });
-        }
-        return res.status(409).json({
-          ok: false,
-          awaitingSafaricomCallback: true,
-          status: existing.status,
-          error:
-            existing.status === 'REJECTED'
-              ? existing.resultDesc || 'Safaricom rejected this transaction and it cannot be marked Confirmed.'
-              : 'Transaction cannot be marked Confirmed until Safaricom returns a verified successful payment result callback (/api/mpesa/b2c-result or /api/mpesa/tx-status-result).',
-          transaction: existing,
-        });
+      if (existing.status === 'COMPLETED' && existing.callbackVerified === true) {
+        return res.json({ ok: true, transaction: existing });
       }
-
-      existing.status = 'COMPLETED';
-      if (receipt) existing.mpesaReceipt = receipt;
-      const receiptLabel = receipt || existing.mpesaReceipt || existing.id;
-      const confirmMsg = `D Cash Confirmed (${receiptLabel}): Ksh${(existing.kesAmount || kesAmount).toLocaleString()} settled for ${
-        existing.phone || phone || 'Recipient'
-      }.`;
-      existing.safaricomConfirmationText = existing.safaricomConfirmationText || confirmMsg;
-      existing.resultDesc = existing.safaricomConfirmationText;
-      existing.updatedAt = Date.now();
-      mpesaTransactions.set(existing.id, existing);
-      broadcastMpesaTxUpdate(existing);
-      return res.json({ ok: true, transaction: existing });
+      return res.status(409).json({
+        ok: false,
+        awaitingSafaricomCallback: true,
+        status: existing.status,
+        error:
+          existing.status === 'REJECTED'
+            ? existing.resultDesc || 'Safaricom rejected this transaction and it cannot be marked Confirmed.'
+            : 'Transaction cannot be marked Confirmed until Safaricom returns a verified successful payment result callback (/api/mpesa/b2c-result or /api/mpesa/tx-status-result).',
+        transaction: existing,
+      });
     }
 
     return res.status(404).json({
@@ -3741,7 +4283,9 @@ async function startServer() {
 
     if (existing && existing.status === 'PENDING') {
       existing.status = 'REJECTED';
+      existing.waitingReasons = [];
       existing.resultDesc = reason;
+      appendTxLifecycleEvent(existing, 'REJECTED', 'Transfer Cancelled', reason, 'USER_ACTION');
       existing.updatedAt = Date.now();
       mpesaTransactions.set(existing.id, existing);
       broadcastMpesaTxUpdate(existing);
@@ -3865,2206 +4409,9 @@ async function startServer() {
     return res.json(payload);
   });
 
-  // D Cash App (Deriv Payment Agent + Kenya M-Pesa Bridge) Routes
-  const isValidHttpUrl = (val: string) => /^https?:\/\/[^/\s]+/i.test(val);
-
-  const resolveDcashUrls = (req: Request, dcashApiUrl: string, publicBase: string) => {
-    const hasValidExternalUrl = isValidHttpUrl(dcashApiUrl);
-    const cleanExternal = hasValidExternalUrl ? dcashApiUrl.replace(/\/+$/, '') : '';
-    const checkoutUrl = publicBase ? `${publicBase}/?cashier=dcash` : '/?cashier=dcash';
-    const apiBaseUrl = publicBase ? `${publicBase}/api/dcash` : '/api/dcash';
-    const builtInTransferUrl = publicBase
-      ? `${publicBase}/api/dcash/v1/transfers`
-      : '/api/dcash/v1/transfers';
-    const callbackUrl = publicBase ? `${publicBase}/api/dcash/callback` : '/api/dcash/callback';
-    const transferUrl = cleanExternal ? `${cleanExternal}/v1/transfers` : builtInTransferUrl;
-    const paymentAgentUrl = 'https://app.deriv.com/cashier/payment-agent';
-
-    return {
-      hasValidExternalUrl,
-      externalApiUrl: cleanExternal || null,
-      checkoutUrl,
-      apiBaseUrl,
-      builtInTransferUrl,
-      transferUrl,
-      callbackUrl,
-      paymentAgentUrl,
-    };
-  };
-
-  const createBuiltInDcashTransfer = (params: {
-    direction: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER';
-    phone: string;
-    usdAmount: number;
-    kesAmount: number;
-    derivLoginId?: string;
-    standalone?: boolean;
-    dcashAccount?: string;
-    agentLoginId: string;
-    transferUrl: string;
-    callbackUrl: string;
-    checkoutUrl: string;
-    endpointLabel: string;
-  }) => {
-    const reference = `DCASH-${Date.now().toString(36).toUpperCase()}-${Math.random()
-      .toString(36)
-      .slice(2, 6)
-      .toUpperCase()}`;
-
-    const isStandalone = Boolean(params.standalone || params.direction === 'TRANSFER' || !params.derivLoginId);
-    const record: MpesaTxRecord = {
-      id: reference,
-      type: params.direction === 'WITHDRAWAL' ? 'B2C_WITHDRAWAL' : 'STK_DEPOSIT',
-      standalone: isStandalone,
-      environment: 'production',
-      phone: params.phone,
-      usdAmount: params.usdAmount,
-      kesAmount: params.kesAmount,
-      loginId: isStandalone ? undefined : params.derivLoginId,
-      partyB: params.agentLoginId,
-      status: 'PENDING',
-      resultDesc:
-        params.direction === 'TRANSFER'
-          ? `D Cash standalone money transfer queued (${params.dcashAccount || params.phone}) — awaiting callback confirmation at ${params.callbackUrl}`
-          : `D Cash Bridge URL transfer queued (${params.agentLoginId}) — awaiting callback confirmation at ${params.callbackUrl}`,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-
-    mpesaTransactions.set(reference, record);
-
-    const payload = {
-      ok: true,
-      configured: false,
-      builtInBridge: true,
-      bridgeMode: 'BUILTIN_BRIDGE' as const,
-      direction: params.direction,
-      standalone: isStandalone,
-      status: 'PENDING' as const,
-      reference,
-      transactionId: reference,
-      agentLoginId: isStandalone ? undefined : params.agentLoginId,
-      transferUrl: params.transferUrl,
-      callbackUrl: params.callbackUrl,
-      checkoutUrl: params.checkoutUrl,
-      message:
-        params.direction === 'TRANSFER'
-          ? `D Cash standalone transfer ${reference} created ($${params.usdAmount.toFixed(
-              2
-            )} / KES ${params.kesAmount.toLocaleString()} -> ${params.dcashAccount || params.phone}). Awaiting confirmation at ${params.callbackUrl}.`
-          : `D Cash Bridge URL order ${reference} created ($${params.usdAmount.toFixed(
-              2
-            )} / KES ${params.kesAmount.toLocaleString()}). Complete via Deriv Payment Agent / M-Pesa or POST confirmation to ${params.callbackUrl}.`,
-    };
-
-    recordCashierDiagnostic({
-      channel: 'D_CASH',
-      method: 'POST',
-      endpoint: params.endpointLabel,
-      httpStatus: 202,
-      outcome: 'PENDING',
-      phoneOrTarget: `${params.dcashAccount || params.phone} (Agent: ${params.agentLoginId})`,
-      usdAmount: params.usdAmount,
-      kesAmount: params.kesAmount,
-      reference,
-      summary: payload.message,
-      responsePayload: payload,
-    });
-
-    return payload;
-  };
-
-  app.get('/api/dcash/status', (req, res) => {
-    const dcashApiUrl = cleanEnvVar(process.env.DCASH_API_URL).replace(/\/+$/, '');
-    const dcashApiKey = cleanEnvVar(process.env.DCASH_API_KEY);
-    const agentLoginId = cleanEnvVar(process.env.DCASH_AGENT_LOGINID) || 'CR-DCASH-KE';
-    const paybill = cleanEnvVar(process.env.DCASH_PAYBILL) || '247247';
-    const daraja = getDarajaConfig();
-    const publicBase = resolvePublicBaseUrl(req, daraja.appUrl, daraja.callbackBaseUrl);
-    const urls = resolveDcashUrls(req, dcashApiUrl, publicBase);
-    const externalApiConfigured = Boolean(urls.hasValidExternalUrl && dcashApiKey);
-
-    const warnings: string[] = [];
-    if (dcashApiUrl && !urls.hasValidExternalUrl) {
-      warnings.push(
-        `DCASH_API_URL in Secrets is not an https:// URL — built-in D Cash URL (${urls.builtInTransferUrl}) is active.`
-      );
-    }
-
-    return res.json({
-      ok: true,
-      dcashApiConfigured: externalApiConfigured,
-      dcashBuiltinReady: true,
-      bridgeMode: externalApiConfigured ? 'EXTERNAL_API' : 'BUILTIN_BRIDGE',
-      darajaReady: daraja.stkConfigured || daraja.b2cConfigured,
-      agentLoginId,
-      paybill,
-      warnings,
-      callbackUrl: urls.callbackUrl,
-      urls: {
-        checkoutUrl: urls.checkoutUrl,
-        apiBaseUrl: urls.apiBaseUrl,
-        transferUrl: urls.transferUrl,
-        builtInTransferUrl: urls.builtInTransferUrl,
-        callbackUrl: urls.callbackUrl,
-        externalApiUrl: urls.externalApiUrl,
-        paymentAgentUrl: urls.paymentAgentUrl,
-      },
-    });
-  });
-
-  app.post('/api/dcash/v1/transfers', (req, res) => {
-    const {
-      direction,
-      phone,
-      usdAmount,
-      kesAmount,
-      derivLoginId,
-      loginId,
-      standalone,
-      dcashAccount,
-      dcashTag,
-      agentLoginId,
-    } = req.body || {};
-    const resolvedAgent = cleanEnvVar(agentLoginId) || cleanEnvVar(process.env.DCASH_AGENT_LOGINID) || 'CR-DCASH-KE';
-    const dcashApiUrl = cleanEnvVar(process.env.DCASH_API_URL).replace(/\/+$/, '');
-    const cfg = getDarajaConfig();
-    const publicBase = resolvePublicBaseUrl(req, cfg.appUrl, cfg.callbackBaseUrl);
-    const urls = resolveDcashUrls(req, dcashApiUrl, publicBase);
-
-    if (!phone || !/^254(7|1)\d{8}$/.test(String(phone))) {
-      return res.status(400).json({ ok: false, error: 'Valid Kenyan Safaricom MSISDN (2547XXXXXXXX) required.' });
-    }
-
-    const amountUsd = Number(usdAmount || 0);
-    const amountKes = Math.round(Number(kesAmount || 0)) || Math.round(amountUsd * 129);
-    if (!amountUsd || amountUsd < 10) {
-      return res.status(400).json({ ok: false, error: 'Minimum D Cash App transaction is $10.00 USD.' });
-    }
-
-    const dirUpper = String(direction || '').trim().toUpperCase();
-    const resolvedDir: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER' =
-      dirUpper === 'TRANSFER' || dirUpper === 'SEND' || dirUpper === 'MONEY_TRANSFER'
-        ? 'TRANSFER'
-        : dirUpper === 'WITHDRAWAL' || dirUpper === 'WITHDRAW'
-        ? 'WITHDRAWAL'
-        : 'DEPOSIT';
-    const rawLogin = String(derivLoginId || loginId || '').trim();
-    const isStandalone = Boolean(standalone === true || resolvedDir === 'TRANSFER' || !rawLogin || rawLogin.toUpperCase() === 'STANDALONE');
-
-    const payload = createBuiltInDcashTransfer({
-      direction: resolvedDir,
-      phone: String(phone),
-      usdAmount: amountUsd,
-      kesAmount: amountKes,
-      derivLoginId: isStandalone ? undefined : rawLogin,
-      standalone: isStandalone,
-      dcashAccount: dcashAccount || dcashTag || String(phone),
-      agentLoginId: resolvedAgent,
-      transferUrl: urls.builtInTransferUrl,
-      callbackUrl: urls.callbackUrl,
-      checkoutUrl: urls.checkoutUrl,
-      endpointLabel: '/api/dcash/v1/transfers',
-    });
-
-    return res.status(202).json(payload);
-  });
-
-  app.get('/api/dcash/v1/transfers/:reference', (req, res) => {
-    const ref = String(req.params.reference || '');
-    const tx = mpesaTransactions.get(ref);
-    if (!tx) {
-      return res.status(404).json({ ok: false, error: `D Cash transfer ${ref} not found.` });
-    }
-    return res.json({
-      ok: true,
-      reference: tx.id,
-      status: tx.status,
-      phone: tx.phone,
-      usdAmount: tx.usdAmount,
-      kesAmount: tx.kesAmount,
-      mpesaReceipt: tx.mpesaReceipt,
-      message: tx.resultDesc,
-      createdAt: tx.createdAt,
-      updatedAt: tx.updatedAt,
-    });
-  });
-
-  app.post('/api/dcash/transfer', async (req, res) => {
-    const { direction, phone, usdAmount, kesAmount, loginId, derivLoginId, standalone, dcashTag, agentLoginId } =
-      req.body || {};
-    const dcashApiUrl = cleanEnvVar(process.env.DCASH_API_URL).replace(/\/+$/, '');
-    const dcashApiKey = cleanEnvVar(process.env.DCASH_API_KEY);
-    const resolvedAgent = cleanEnvVar(agentLoginId) || cleanEnvVar(process.env.DCASH_AGENT_LOGINID) || 'CR-DCASH-KE';
-    const cfg = getDarajaConfig();
-    const publicBase = resolvePublicBaseUrl(req, cfg.appUrl, cfg.callbackBaseUrl);
-    const urls = resolveDcashUrls(req, dcashApiUrl, publicBase);
-
-    if (!phone || !/^254(7|1)\d{8}$/.test(String(phone))) {
-      return res.status(400).json({ ok: false, error: 'Valid Kenyan Safaricom MSISDN (2547XXXXXXXX) required.' });
-    }
-
-    const amountUsd = Number(usdAmount || 0);
-    const amountKes = Math.round(Number(kesAmount || 0));
-    if (!amountUsd || amountUsd < 10) {
-      return res.status(400).json({ ok: false, error: 'Minimum D Cash App transaction is $10.00 USD.' });
-    }
-
-    const dirUpper = String(direction || '').trim().toUpperCase();
-    const resolvedDir: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER' =
-      dirUpper === 'TRANSFER' || dirUpper === 'SEND' || dirUpper === 'MONEY_TRANSFER'
-        ? 'TRANSFER'
-        : dirUpper === 'WITHDRAWAL' || dirUpper === 'WITHDRAW'
-        ? 'WITHDRAWAL'
-        : 'DEPOSIT';
-    const rawLogin = String(derivLoginId || loginId || '').trim();
-    const isStandalone = Boolean(standalone === true || resolvedDir === 'TRANSFER' || !rawLogin || rawLogin.toUpperCase() === 'STANDALONE');
-
-    if (!urls.hasValidExternalUrl || !dcashApiKey) {
-      const payload = createBuiltInDcashTransfer({
-        direction: resolvedDir,
-        phone: String(phone),
-        usdAmount: amountUsd,
-        kesAmount: amountKes,
-        derivLoginId: isStandalone ? undefined : rawLogin,
-        standalone: isStandalone,
-        dcashAccount: dcashTag || String(phone),
-        agentLoginId: resolvedAgent,
-        transferUrl: urls.builtInTransferUrl,
-        callbackUrl: urls.callbackUrl,
-        checkoutUrl: urls.checkoutUrl,
-        endpointLabel: '/api/dcash/transfer (built-in URL)',
-      });
-      return res.status(202).json(payload);
-    }
-
-    try {
-      const upstream = await fetch(`${dcashApiUrl}/v1/transfers`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${dcashApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          direction: resolvedDir,
-          phone: String(phone),
-          usdAmount: amountUsd,
-          kesAmount: amountKes,
-          derivLoginId: isStandalone ? undefined : rawLogin,
-          standalone: isStandalone,
-          dcashAccount: dcashTag || String(phone),
-          agentLoginId: isStandalone ? undefined : resolvedAgent,
-          callbackUrl: urls.callbackUrl,
-        }),
-      });
-
-      const data = (await upstream.json().catch(() => ({}))) as any;
-      if (!upstream.ok) {
-        const payload = {
-          ok: false,
-          configured: true,
-          status: 'REJECTED',
-          error: data?.error || data?.message || `D Cash gateway returned HTTP ${upstream.status}`,
-        };
-        recordCashierDiagnostic({
-          channel: 'D_CASH',
-          method: 'POST',
-          endpoint: '/api/dcash/transfer',
-          httpStatus: 502,
-          outcome: 'REJECTED',
-          phoneOrTarget: `${dcashTag || phone} (Agent: ${resolvedAgent})`,
-          usdAmount: amountUsd,
-          kesAmount: amountKes,
-          summary: payload.error,
-          responsePayload: payload,
-        });
-        return res.status(502).json(payload);
-      }
-
-      const id = String(data?.reference || data?.transactionId || `DCASH-${Date.now()}`);
-      const record: MpesaTxRecord = {
-        id,
-        type: direction === 'WITHDRAWAL' ? 'B2C_WITHDRAWAL' : 'STK_DEPOSIT',
-        environment: 'production',
-        phone: String(phone),
-        usdAmount: amountUsd,
-        kesAmount: amountKes,
-        loginId,
-        status: data?.status === 'COMPLETED' ? 'COMPLETED' : 'PENDING',
-        mpesaReceipt: data?.mpesaReceipt ? String(data.mpesaReceipt) : undefined,
-        resultDesc: data?.message || 'D Cash App transfer initiated — awaiting confirmation.',
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      mpesaTransactions.set(id, record);
-      if (record.status === 'COMPLETED') {
-        broadcastMpesaTxUpdate(record);
-      }
-
-      const payload = {
-        ok: true,
-        configured: true,
-        bridgeMode: 'EXTERNAL_API' as const,
-        status: record.status,
-        reference: id,
-        mpesaReceipt: data?.mpesaReceipt,
-        agentLoginId: resolvedAgent,
-        transferUrl: urls.transferUrl,
-        callbackUrl: urls.callbackUrl,
-        checkoutUrl: urls.checkoutUrl,
-        message: data?.message || 'D Cash App transfer submitted.',
-      };
-      recordCashierDiagnostic({
-        channel: 'D_CASH',
-        method: 'POST',
-        endpoint: '/api/dcash/transfer',
-        httpStatus: 202,
-        outcome: record.status === 'COMPLETED' ? 'OK' : 'PENDING',
-        phoneOrTarget: `${dcashTag || phone} (Agent: ${resolvedAgent})`,
-        usdAmount: amountUsd,
-        kesAmount: amountKes,
-        reference: id,
-        summary: payload.message,
-        responsePayload: payload,
-      });
-      return res.status(202).json(payload);
-    } catch (err: any) {
-      const payload = {
-        ok: false,
-        configured: true,
-        status: 'REJECTED',
-        error: err?.message || 'Unable to reach D Cash App API.',
-      };
-      recordCashierDiagnostic({
-        channel: 'D_CASH',
-        method: 'POST',
-        endpoint: '/api/dcash/transfer',
-        httpStatus: 502,
-        outcome: 'REJECTED',
-        phoneOrTarget: `${dcashTag || phone} (Agent: ${resolvedAgent})`,
-        usdAmount: amountUsd,
-        kesAmount: amountKes,
-        summary: payload.error,
-        responsePayload: payload,
-      });
-      return res.status(502).json(payload);
-    }
-  });
-
-  app.post('/api/dcash/callback', (req, res) => {
-    const bodyObj = typeof req.body === 'object' && req.body !== null ? req.body : {};
-    const { reference, status, mpesaReceipt, message } = bodyObj as Record<string, unknown>;
-    const refStr = reference ? String(reference) : undefined;
-    let matchedTransaction = false;
-
-    if (refStr && mpesaTransactions.has(refStr)) {
-      matchedTransaction = true;
-      const existing = mpesaTransactions.get(refStr)!;
-      existing.status =
-        status === 'COMPLETED' || status === 'SUCCESS'
-          ? 'COMPLETED'
-          : status === 'FAILED' || status === 'REJECTED'
-          ? 'REJECTED'
-          : 'PENDING';
-      if (mpesaReceipt) existing.mpesaReceipt = String(mpesaReceipt);
-      if (message) existing.resultDesc = String(message);
-      if (existing.status === 'COMPLETED') {
-        existing.safaricomConfirmationText = message
-          ? String(message)
-          : mpesaReceipt
-          ? `D Cash Confirmed (${String(mpesaReceipt)}): KES ${existing.kesAmount.toLocaleString()} settled for ${existing.phone}.`
-          : `D Cash Bridge Confirmed (${existing.id}): KES ${existing.kesAmount.toLocaleString()} settled for ${existing.phone}.`;
-      }
-      existing.updatedAt = Date.now();
-      mpesaTransactions.set(existing.id, existing);
-      broadcastMpesaTxUpdate(existing);
-    }
-
-    const rawEntry = recordIncomingWebhook(req as Request & { rawBody?: string }, {
-      kind: 'DCASH_CALLBACK',
-      endpoint: '/api/dcash/callback',
-      reference: refStr,
-      resultCode: status ? String(status) : undefined,
-      resultDesc: message ? String(message) : undefined,
-      mpesaReceipt: mpesaReceipt ? String(mpesaReceipt) : undefined,
-      matchedTransaction,
-    });
-
-    recordCashierDiagnostic({
-      channel: 'D_CASH',
-      method: 'POST',
-      endpoint: '/api/dcash/callback',
-      httpStatus: 200,
-      outcome: status === 'FAILED' || status === 'REJECTED' ? 'REJECTED' : 'OK',
-      reference: refStr,
-      summary: message
-        ? `D Cash webhook (${matchedTransaction ? 'matched tx' : 'unmatched ref'}): ${String(message)}`
-        : `D Cash webhook POST received (${status ? String(status) : 'ACK'}) from ${rawEntry.sourceIp}`,
-      responsePayload:
-        typeof req.body === 'object' && req.body !== null ? (req.body as Record<string, unknown>) : { raw: req.body },
-    });
-    return res.json({ ok: true, matchedTransaction, reference: refStr });
-  });
-
-  // Valtex App Integration (Deposits & Withdrawal Confirmation)
-  const getValtexConfig = (req: Request) => {
-    const rawApiUrl = cleanEnvVar(process.env.VALTEX_API_URL)
-      .replace(/\/+$/, '')
-      .replace(/\/v1\/transfers$/i, '');
-    const normalizedApiUrl =
-      rawApiUrl && !/^https?:\/\//i.test(rawApiUrl) && /^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?(\/.*)?$/i.test(rawApiUrl)
-        ? `https://${rawApiUrl}`
-        : rawApiUrl;
-    const valtexApiKey = cleanEnvVar(process.env.VALTEX_API_KEY);
-    const valtexWebhookSecret = cleanEnvVar(process.env.VALTEX_WEBHOOK_SECRET);
-    const valtexMerchantId = cleanEnvVar(process.env.VALTEX_MERCHANT_ID) || 'VALTEX-NDERISKOOL';
-    const cfg = getDarajaConfig();
-    const publicBase = resolvePublicBaseUrl(req, cfg.appUrl, cfg.callbackBaseUrl);
-    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim().toLowerCase();
-    const hasHttpUrl = isValidHttpUrl(normalizedApiUrl);
-    const isSelfLoop =
-      hasHttpUrl &&
-      Boolean(
-        (reqHost && normalizedApiUrl.toLowerCase().includes(reqHost)) ||
-          (publicBase && normalizedApiUrl.toLowerCase().startsWith(publicBase.toLowerCase()))
-      );
-    const hasExternalApiUrl = hasHttpUrl && !isSelfLoop;
-    const externalConfigured = Boolean(hasExternalApiUrl && valtexApiKey);
-    const invalidExternalApiUrl = Boolean(rawApiUrl && !hasHttpUrl);
-    const externalApiWarning = invalidExternalApiUrl
-      ? 'VALTEX_API_URL is not a valid https:// base URL (e.g. https://api.valtex.example); operating in Built-In Valtex Webhook Bridge mode.'
-      : isSelfLoop
-      ? 'VALTEX_API_URL points to this app itself; operating in Built-In Valtex Webhook Bridge mode to prevent request loops.'
-      : hasExternalApiUrl && !valtexApiKey
-      ? 'VALTEX_API_URL is set without VALTEX_API_KEY; operating in Built-In Valtex Webhook Bridge mode until VALTEX_API_KEY is added.'
-      : null;
-    const baseSelf = publicBase || '';
-    return {
-      valtexApiUrl: hasExternalApiUrl ? normalizedApiUrl : '',
-      valtexApiKey,
-      valtexWebhookSecret,
-      valtexMerchantId,
-      externalConfigured,
-      hasExternalApiUrl,
-      invalidExternalApiUrl,
-      externalApiWarning,
-      publicBase,
-      urls: {
-        checkoutUrl: baseSelf ? `${baseSelf}/?cashier=valtex` : '/?cashier=valtex',
-        apiBaseUrl: baseSelf ? `${baseSelf}/api/valtex` : '/api/valtex',
-        depositUrl: baseSelf ? `${baseSelf}/api/valtex/deposit` : '/api/valtex/deposit',
-        withdrawUrl: baseSelf ? `${baseSelf}/api/valtex/withdraw` : '/api/valtex/withdraw',
-        transferUrl: hasExternalApiUrl
-          ? `${normalizedApiUrl}/v1/transfers`
-          : baseSelf
-          ? `${baseSelf}/api/valtex/v1/transfers`
-          : '/api/valtex/v1/transfers',
-        callbackUrl: baseSelf ? `${baseSelf}/api/valtex/callback` : '/api/valtex/callback',
-        confirmUrl: baseSelf ? `${baseSelf}/api/valtex/confirm` : '/api/valtex/confirm',
-      },
-    };
-  };
-
-  const applyValtexVerificationPayload = (
-    tx: MpesaTxRecord,
-    params: {
-      statusRaw?: unknown;
-      receipt?: string;
-      message?: string;
-      amount?: number;
-      source: 'VALTEX_CALLBACK' | 'VALTEX_API';
-    }
-  ): { updated: boolean; validConfirmation: boolean; error?: string } => {
-    const st = String(params.statusRaw || '').trim().toUpperCase();
-    const stToken = st.includes('.') ? st.split('.').pop() || st : st;
-    const receipt = params.receipt ? String(params.receipt).trim() : undefined;
-    const isRejected = ['FAILED', 'REJECTED', 'CANCELLED', 'CANCELED', 'DECLINED', 'REVERSED'].includes(stToken);
-    const isCompleted = ['COMPLETED', 'COMPLETE', 'CONFIRMED', 'SUCCESS', 'SUCCEEDED', 'SETTLED', 'PAID'].includes(stToken);
-
-    if (isRejected) {
-      tx.status = 'REJECTED';
-      tx.callbackVerified = true;
-      tx.verificationSource = params.source;
-      if (receipt) tx.mpesaReceipt = receipt;
-      tx.resultDesc = params.message || `Valtex reported transaction ${st.toLowerCase()}.`;
-      tx.updatedAt = Date.now();
-      mpesaTransactions.set(tx.id, tx);
-      broadcastMpesaTxUpdate(tx);
-      return { updated: true, validConfirmation: true };
-    }
-
-    if (isCompleted) {
-      const hasValidReceipt = Boolean(receipt && receipt.length >= 4 && !receipt.startsWith('PING'));
-      const amountPositive =
-        params.amount !== undefined
-          ? !Number.isNaN(params.amount) && params.amount > 0
-          : tx.kesAmount > 0 || tx.usdAmount > 0;
-      if (!hasValidReceipt || !amountPositive) {
-        tx.resultDesc =
-          'Valtex callback reported Completed without a valid receipt/confirmation code or positive amount; staying PENDING.';
-        tx.updatedAt = Date.now();
-        mpesaTransactions.set(tx.id, tx);
-        broadcastMpesaTxUpdate(tx);
-        return { updated: false, validConfirmation: false, error: tx.resultDesc };
-      }
-
-      tx.status = 'COMPLETED';
-      tx.callbackVerified = true;
-      tx.verificationSource = params.source;
-      tx.mpesaReceipt = receipt;
-      const kesVal = Number(tx.kesAmount || 0).toLocaleString();
-      const targetDisplay = tx.recipientPhone || tx.valtexAccountId || tx.phone;
-      tx.safaricomConfirmationText =
-        params.message ||
-        `Valtex Confirmed (${receipt}): $${tx.usdAmount.toFixed(2)} USD (KES ${kesVal}) ${
-          tx.type === 'VALTEX_DEPOSIT'
-            ? 'deposited from'
-            : tx.type === 'VALTEX_TRANSFER'
-            ? 'transferred to'
-            : 'disbursed to'
-        } ${targetDisplay}.`;
-      tx.resultDesc = tx.safaricomConfirmationText;
-      tx.updatedAt = Date.now();
-      mpesaTransactions.set(tx.id, tx);
-      broadcastMpesaTxUpdate(tx);
-      return { updated: true, validConfirmation: true };
-    }
-
-    if (params.message) {
-      tx.resultDesc = params.message;
-      tx.updatedAt = Date.now();
-      mpesaTransactions.set(tx.id, tx);
-    }
-    return { updated: false, validConfirmation: false };
-  };
-
-  app.get('/api/valtex', (req, res) => {
-    const vcfg = getValtexConfig(req);
-    return res.json({
-      ok: true,
-      environment: 'production',
-      mode: vcfg.externalConfigured ? 'EXTERNAL_VALTEX_API' : 'VALTEX_WEBHOOK_BRIDGE',
-      merchantId: vcfg.valtexMerchantId,
-      externalApiConfigured: vcfg.externalConfigured,
-      invalidExternalApiUrl: vcfg.invalidExternalApiUrl,
-      externalApiWarning: vcfg.externalApiWarning,
-      webhookSecretConfigured: Boolean(vcfg.valtexWebhookSecret),
-      callbackAuthGated: isPreviewAuthGatedUrl(vcfg.publicBase),
-      urls: vcfg.urls,
-    });
-  });
-
-  app.get('/api/valtex/status', (req, res) => {
-    const vcfg = getValtexConfig(req);
-    const valtexTxs = Array.from(mpesaTransactions.values()).filter(
-      (t) => t.type === 'VALTEX_DEPOSIT' || t.type === 'VALTEX_WITHDRAWAL' || t.type === 'VALTEX_TRANSFER'
-    );
-    return res.json({
-      ok: true,
-      connected: true,
-      mode: vcfg.externalConfigured ? 'EXTERNAL_VALTEX_API' : 'VALTEX_WEBHOOK_BRIDGE',
-      externalApiConfigured: vcfg.externalConfigured,
-      invalidExternalApiUrl: vcfg.invalidExternalApiUrl,
-      externalApiWarning: vcfg.externalApiWarning,
-      webhookSecretConfigured: Boolean(vcfg.valtexWebhookSecret),
-      merchantId: vcfg.valtexMerchantId,
-      callbackAuthGated: isPreviewAuthGatedUrl(vcfg.publicBase),
-      urls: vcfg.urls,
-      stats: {
-        total: valtexTxs.length,
-        pending: valtexTxs.filter((t) => t.status === 'PENDING').length,
-        confirmed: valtexTxs.filter((t) => t.status === 'COMPLETED' && t.callbackVerified === true).length,
-        rejected: valtexTxs.filter((t) => t.status === 'REJECTED').length,
-      },
-    });
-  });
-
-  app.get('/api/valtex/transactions', (_req, res) => {
-    const list = Array.from(mpesaTransactions.values())
-      .filter((t) => t.type === 'VALTEX_DEPOSIT' || t.type === 'VALTEX_WITHDRAWAL' || t.type === 'VALTEX_TRANSFER')
-      .sort((a, b) => b.createdAt - a.createdAt);
-    return res.json({ ok: true, transactions: list });
-  });
-
-  const handleValtexCreateTransfer = async (
-    req: Request,
-    res: Response,
-    forcedDirection?: 'DEPOSIT' | 'WITHDRAWAL'
-  ) => {
-    const vcfg = getValtexConfig(req);
-    const body = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as Record<string, unknown>;
-    const bodyDirection = body.direction ?? body.type ?? body.transferType ?? body.action;
-    const rawPhone = body.phone ?? body.msisdn ?? body.phoneNumber ?? body.mobile;
-    const rawValtexAccount = body.valtexAccountId ?? body.valtexAccount ?? body.accountId ?? body.valtex_account_id;
-    const rawCurrency = String(body.currency || 'USD').trim().toUpperCase();
-    const rawAmount = body.amount !== undefined ? Number(body.amount) : undefined;
-    const rawUsdAmount =
-      body.usdAmount !== undefined
-        ? Number(body.usdAmount)
-        : rawCurrency === 'KES' && rawAmount
-        ? Number((rawAmount / 129.5).toFixed(2))
-        : rawAmount;
-    const rawKesAmount =
-      body.kesAmount !== undefined
-        ? Number(body.kesAmount)
-        : rawCurrency === 'KES' && rawAmount
-        ? rawAmount
-        : undefined;
-    const loginId = body.loginId;
-    const derivLoginId = body.derivLoginId;
-
-    const dirNorm = String(bodyDirection || '').trim().toUpperCase();
-    const isTransferAlias = ['TRANSFER', 'MONEY_TRANSFER', 'SEND', 'P2P'].includes(dirNorm);
-    const isWithdrawalAlias = ['WITHDRAWAL', 'WITHDRAW', 'PAYOUT', 'B2C', 'DISBURSEMENT', 'OUT'].includes(dirNorm);
-    const isDepositAlias = ['DEPOSIT', 'PAYIN', 'COLLECTION', 'STK', 'IN', ''].includes(dirNorm);
-    if (!forcedDirection && dirNorm && !isWithdrawalAlias && !isDepositAlias && !isTransferAlias) {
-      return res.status(400).json({
-        ok: false,
-        error: 'Invalid transfer direction. Expected DEPOSIT, WITHDRAWAL, or TRANSFER.',
-      });
-    }
-    const direction: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER' =
-      forcedDirection || (isTransferAlias ? 'TRANSFER' : isWithdrawalAlias ? 'WITHDRAWAL' : 'DEPOSIT');
-    const resolvedEndpoint =
-      forcedDirection === 'WITHDRAWAL'
-        ? '/api/valtex/withdraw'
-        : forcedDirection === 'DEPOSIT'
-        ? '/api/valtex/deposit'
-        : '/api/valtex/v1/transfers';
-    const parsedPhone = normalizeKenyanMsisdnServer(String(rawPhone || ''));
-    if (!parsedPhone) {
-      return res.status(400).json({
-        ok: false,
-        error: 'Valid Kenyan Safaricom M-Pesa phone number required for Valtex settlement (e.g. 0728424076 or +254793950512).',
-      });
-    }
-
-    const amountUsd = Number(rawUsdAmount || 0);
-    if (!amountUsd || Number.isNaN(amountUsd) || amountUsd < 10) {
-      return res.status(400).json({ ok: false, error: 'Minimum Valtex transaction is $10.00 USD.' });
-    }
-    const amountKes = Math.round(Number(rawKesAmount || 0)) || Math.round(amountUsd * 129.5);
-    const resolvedValtexAccount = String(rawValtexAccount || parsedPhone.phone).trim();
-    const rawLoginInput = String(loginId || derivLoginId || '').trim();
-    const isStandaloneValtex = Boolean(
-      body.standalone === true ||
-        direction === 'TRANSFER' ||
-        !rawLoginInput ||
-        rawLoginInput.toUpperCase() === 'STANDALONE'
-    );
-    const resolvedLoginId = isStandaloneValtex ? undefined : rawLoginInput;
-    const reference = `VTX-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-    const valtexTxType: MpesaTxRecord['type'] =
-      direction === 'TRANSFER'
-        ? 'VALTEX_TRANSFER'
-        : direction === 'WITHDRAWAL'
-        ? 'VALTEX_WITHDRAWAL'
-        : 'VALTEX_DEPOSIT';
-
-    if (vcfg.externalConfigured) {
-      try {
-        const upstream = await fetch(`${vcfg.valtexApiUrl}/v1/transfers`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${vcfg.valtexApiKey}`,
-            'Content-Type': 'application/json',
-            'X-Valtex-Merchant': vcfg.valtexMerchantId,
-          },
-          body: JSON.stringify({
-            reference,
-            direction,
-            standalone: isStandaloneValtex,
-            merchantId: vcfg.valtexMerchantId,
-            derivLoginId: resolvedLoginId,
-            valtexAccountId: resolvedValtexAccount,
-            phone: parsedPhone.msisdn,
-            usdAmount: amountUsd,
-            kesAmount: amountKes,
-            callbackUrl: vcfg.urls.callbackUrl,
-          }),
-        });
-        const upstreamData = (await upstream.json().catch(() => ({}))) as Record<string, any>;
-        if (!upstream.ok) {
-          const payload = {
-            ok: false,
-            configured: true,
-            status: 'REJECTED',
-            error: String(upstreamData.error || upstreamData.message || `Valtex API returned HTTP ${upstream.status}`),
-          };
-          recordCashierDiagnostic({
-            channel: 'VALTEX',
-            method: 'POST',
-            endpoint: resolvedEndpoint,
-            httpStatus: 502,
-            outcome: 'REJECTED',
-            phoneOrTarget: `${resolvedValtexAccount} (${parsedPhone.phone})`,
-            usdAmount: amountUsd,
-            kesAmount: amountKes,
-            summary: payload.error,
-            responsePayload: payload,
-          });
-          return res.status(502).json(payload);
-        }
-
-        const remoteRef = String(upstreamData.reference || upstreamData.transactionId || reference);
-        const record: MpesaTxRecord = {
-          id: remoteRef,
-          type: valtexTxType,
-          standalone: isStandaloneValtex,
-          environment: 'production',
-          phone: parsedPhone.msisdn,
-          recipientPhone: parsedPhone.phone,
-          recipientMsisdn: parsedPhone.msisdn,
-          valtexAccountId: resolvedValtexAccount,
-          usdAmount: amountUsd,
-          kesAmount: amountKes,
-          loginId: resolvedLoginId,
-          status: 'PENDING',
-          callbackVerified: false,
-          resultDesc: String(
-            upstreamData.message ||
-              `Valtex ${direction.toLowerCase()} ${remoteRef} submitted (${parsedPhone.phone}). Awaiting Valtex confirmation callback.`
-          ),
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        };
-        mpesaTransactions.set(remoteRef, record);
-
-        if (upstreamData.status) {
-          applyValtexVerificationPayload(record, {
-            statusRaw: upstreamData.status,
-            receipt: upstreamData.receipt || upstreamData.mpesaReceipt || upstreamData.confirmationCode,
-            message: upstreamData.message,
-            amount: Number(upstreamData.kesAmount || upstreamData.usdAmount || amountKes),
-            source: 'VALTEX_API',
-          });
-        }
-
-        const payload = {
-          ok: true,
-          configured: true,
-          mode: 'EXTERNAL_VALTEX_API' as const,
-          direction,
-          standalone: isStandaloneValtex,
-          status: record.status,
-          callbackVerified: record.callbackVerified,
-          reference: remoteRef,
-          transactionId: remoteRef,
-          mpesaReceipt: record.mpesaReceipt,
-          recipientPhone: parsedPhone.phone,
-          recipientMsisdn: parsedPhone.msisdn,
-          valtexAccountId: resolvedValtexAccount,
-          callbackUrl: vcfg.urls.callbackUrl,
-          message: record.resultDesc,
-        };
-        recordCashierDiagnostic({
-          channel: 'VALTEX',
-          method: 'POST',
-          endpoint: resolvedEndpoint,
-          httpStatus: record.status === 'COMPLETED' ? 200 : 202,
-          outcome: record.status === 'COMPLETED' ? 'OK' : 'PENDING',
-          phoneOrTarget: `${resolvedValtexAccount} (${parsedPhone.phone})`,
-          usdAmount: amountUsd,
-          kesAmount: amountKes,
-          reference: remoteRef,
-          summary: payload.message || 'Valtex order submitted',
-          responsePayload: payload,
-        });
-        return res.status(record.status === 'COMPLETED' ? 200 : 202).json(payload);
-      } catch (err: any) {
-        return res.status(502).json({
-          ok: false,
-          configured: true,
-          error: err?.message || 'Unable to reach external Valtex API.',
-        });
-      }
-    }
-
-    // Built-in Valtex Webhook Bridge (never auto-confirms — stays PENDING until Valtex app confirms via /api/valtex/callback)
-    const record: MpesaTxRecord = {
-      id: reference,
-      type: valtexTxType,
-      standalone: isStandaloneValtex,
-      environment: 'production',
-      phone: parsedPhone.msisdn,
-      recipientPhone: parsedPhone.phone,
-      recipientMsisdn: parsedPhone.msisdn,
-      valtexAccountId: resolvedValtexAccount,
-      usdAmount: amountUsd,
-      kesAmount: amountKes,
-      loginId: resolvedLoginId,
-      status: 'PENDING',
-      callbackVerified: false,
-      resultDesc: `Valtex ${direction.toLowerCase()} ${reference} queued ($${amountUsd.toFixed(2)} USD / KES ${amountKes.toLocaleString()} -> ${parsedPhone.phone}). Awaiting Valtex webhook confirmation at ${vcfg.urls.callbackUrl}.`,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    mpesaTransactions.set(reference, record);
-
-    const payload = {
-      ok: true,
-      configured: false,
-      builtInBridge: true,
-      mode: 'VALTEX_WEBHOOK_BRIDGE' as const,
-      direction,
-      standalone: isStandaloneValtex,
-      status: 'PENDING' as const,
-      callbackVerified: false,
-      reference,
-      transactionId: reference,
-      recipientPhone: parsedPhone.phone,
-      recipientMsisdn: parsedPhone.msisdn,
-      valtexAccountId: resolvedValtexAccount,
-      callbackUrl: vcfg.urls.callbackUrl,
-      transferUrl: vcfg.urls.transferUrl,
-      message: record.resultDesc,
-    };
-    recordCashierDiagnostic({
-      channel: 'VALTEX',
-      method: 'POST',
-      endpoint: resolvedEndpoint,
-      httpStatus: 202,
-      outcome: 'PENDING',
-      phoneOrTarget: `${resolvedValtexAccount} (${parsedPhone.phone})`,
-      usdAmount: amountUsd,
-      kesAmount: amountKes,
-      reference,
-      summary: record.resultDesc || 'Valtex order awaiting confirmation',
-      responsePayload: payload,
-    });
-    return res.status(202).json(payload);
-  };
-
-  const handleValtexGetBridge = (req: Request, res: Response, direction: 'DEPOSIT' | 'WITHDRAWAL') => {
-    const acceptHeader = String(req.headers.accept || '');
-    const wantsJson = String(req.query.format || '').toLowerCase() === 'json';
-    const prefersHtml = acceptHeader.includes('text/html') && !wantsJson;
-    const vcfg = getValtexConfig(req);
-
-    if (prefersHtml) {
-      const qs = new URLSearchParams();
-      qs.set('cashier', 'valtex');
-      qs.set('direction', direction);
-      const qAmount = String(req.query.amount || req.query.usdAmount || '').trim();
-      const qPhone = String(req.query.phone || req.query.msisdn || req.query.phoneNumber || '').trim();
-      const qValtexId = String(req.query.valtexId || req.query.valtexAccountId || req.query.accountId || '').trim();
-      if (qAmount) qs.set('amount', qAmount);
-      if (qPhone) qs.set('phone', qPhone);
-      if (qValtexId) qs.set('valtexId', qValtexId);
-      return res.redirect(302, `/?${qs.toString()}`);
-    }
-
-    const txType = direction === 'WITHDRAWAL' ? 'VALTEX_WITHDRAWAL' : 'VALTEX_DEPOSIT';
-    const recent = Array.from(mpesaTransactions.values())
-      .filter((t) => t.type === txType)
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, 20);
-
-    return res.json({
-      ok: true,
-      environment: 'production',
-      direction,
-      endpoint: direction === 'WITHDRAWAL' ? '/api/valtex/withdraw' : '/api/valtex/deposit',
-      method: 'POST',
-      mode: vcfg.externalConfigured ? 'EXTERNAL_VALTEX_API' : 'VALTEX_WEBHOOK_BRIDGE',
-      externalApiConfigured: vcfg.externalConfigured,
-      invalidExternalApiUrl: vcfg.invalidExternalApiUrl,
-      externalApiWarning: vcfg.externalApiWarning,
-      webhookSecretConfigured: Boolean(vcfg.valtexWebhookSecret),
-      callbackAuthGated: isPreviewAuthGatedUrl(vcfg.publicBase),
-      merchantId: vcfg.valtexMerchantId,
-      checkoutUrl: `${vcfg.urls.checkoutUrl}&direction=${direction}`,
-      callbackUrl: vcfg.urls.callbackUrl,
-      confirmUrl: vcfg.urls.confirmUrl,
-      requiredBodyFields: {
-        phone: '0728424076 (or 254728424076)',
-        usdAmount: 'Number >= 10 (or amount + currency)',
-        valtexAccountId: 'Optional Valtex wallet handle',
-      },
-      transactions: recent,
-    });
-  };
-
-  app.get('/api/valtex/deposit', (req, res) => handleValtexGetBridge(req, res, 'DEPOSIT'));
-  app.get('/api/valtex/withdraw', (req, res) => handleValtexGetBridge(req, res, 'WITHDRAWAL'));
-  app.get('/api/valtex/v1/transfers', (req, res) => {
-    const acceptHeader = String(req.headers.accept || '');
-    const wantsJson = String(req.query.format || '').toLowerCase() === 'json' || !acceptHeader.includes('text/html');
-    if (!wantsJson && !req.query.status) {
-      const qs = new URLSearchParams();
-      qs.set('cashier', 'valtex');
-      const qDirection = String(req.query.direction || '').trim().toUpperCase();
-      const qAmount = String(req.query.amount || req.query.usdAmount || '').trim();
-      const qPhone = String(req.query.phone || req.query.msisdn || req.query.phoneNumber || '').trim();
-      const qValtexId = String(req.query.valtexId || req.query.valtexAccountId || req.query.accountId || '').trim();
-      if (qDirection === 'DEPOSIT' || qDirection === 'WITHDRAWAL' || qDirection === 'TRANSFER') qs.set('direction', qDirection);
-      if (qAmount) qs.set('amount', qAmount);
-      if (qPhone) qs.set('phone', qPhone);
-      if (qValtexId) qs.set('valtexId', qValtexId);
-      return res.redirect(302, `/?${qs.toString()}`);
-    }
-
-    const vcfg = getValtexConfig(req);
-    const filterDirection = String(req.query.direction || '').trim().toUpperCase();
-    const filterStatus = String(req.query.status || '').trim().toUpperCase();
-    const list = Array.from(mpesaTransactions.values())
-      .filter((t) => {
-        if (t.type !== 'VALTEX_DEPOSIT' && t.type !== 'VALTEX_WITHDRAWAL' && t.type !== 'VALTEX_TRANSFER') return false;
-        if (filterDirection === 'DEPOSIT' && t.type !== 'VALTEX_DEPOSIT') return false;
-        if (filterDirection === 'WITHDRAWAL' && t.type !== 'VALTEX_WITHDRAWAL') return false;
-        if (filterDirection === 'TRANSFER' && t.type !== 'VALTEX_TRANSFER') return false;
-        if (filterStatus && t.status !== filterStatus) return false;
-        return true;
-      })
-      .sort((a, b) => b.createdAt - a.createdAt);
-    return res.json({
-      ok: true,
-      environment: 'production',
-      endpoint: '/api/valtex/v1/transfers',
-      method: 'POST',
-      mode: vcfg.externalConfigured ? 'EXTERNAL_VALTEX_API' : 'VALTEX_WEBHOOK_BRIDGE',
-      merchantId: vcfg.valtexMerchantId,
-      externalApiConfigured: vcfg.externalConfigured,
-      invalidExternalApiUrl: vcfg.invalidExternalApiUrl,
-      externalApiWarning: vcfg.externalApiWarning,
-      webhookSecretConfigured: Boolean(vcfg.valtexWebhookSecret),
-      callbackAuthGated: isPreviewAuthGatedUrl(vcfg.publicBase),
-      requiredBodyFields: {
-        direction: 'DEPOSIT | WITHDRAWAL',
-        phone: '0728424076 (or 254728424076)',
-        usdAmount: 'Number >= 10 (or amount + currency)',
-        valtexAccountId: 'Optional Valtex wallet handle',
-      },
-      urls: vcfg.urls,
-      transactions: list,
-    });
-  });
-  app.get('/api/valtex/callback', (req, res) => {
-    const vcfg = getValtexConfig(req);
-    const recentWebhooks = incomingWebhookCallbacks
-      .filter((w) => w.kind === 'VALTEX_CALLBACK')
-      .slice(0, 10)
-      .map((w) => ({
-        id: w.id,
-        receivedAt: w.receivedAt,
-        reference: w.reference,
-        resultCode: w.resultCode,
-        resultDesc: w.resultDesc,
-        mpesaReceipt: w.mpesaReceipt,
-        matchedTransaction: w.matchedTransaction,
-        sourceIp: w.sourceIp,
-      }));
-    return res.json({
-      ok: true,
-      environment: 'production',
-      endpoint: '/api/valtex/callback',
-      method: 'POST',
-      merchantId: vcfg.valtexMerchantId,
-      mode: vcfg.externalConfigured ? 'EXTERNAL_VALTEX_API' : 'VALTEX_WEBHOOK_BRIDGE',
-      webhookSecretConfigured: Boolean(vcfg.valtexWebhookSecret),
-      signatureHeader: 'X-Valtex-Signature (HMAC-SHA256 hex or sha256=<hex> of raw JSON body)',
-      callbackAuthGated: isPreviewAuthGatedUrl(vcfg.publicBase),
-      externalApiConfigured: vcfg.externalConfigured,
-      externalApiWarning: vcfg.externalApiWarning,
-      urls: vcfg.urls,
-      expectedBody: {
-        reference: 'VTX-...',
-        status: 'COMPLETED | FAILED | REJECTED (or event: transfer.completed)',
-        receipt: 'Safaricom / Valtex confirmation code',
-        amount: 'Optional settled amount',
-        message: 'Optional confirmation text',
-      },
-      recentWebhooks,
-    });
-  });
-  app.get('/api/valtex/confirm', (req, res) => {
-    const vcfg = getValtexConfig(req);
-    return res.json({
-      ok: true,
-      endpoint: '/api/valtex/confirm',
-      method: 'POST',
-      urls: vcfg.urls,
-      expectedBody: {
-        reference: 'VTX-...',
-      },
-    });
-  });
-
-  app.post('/api/valtex/deposit', (req, res) => handleValtexCreateTransfer(req, res, 'DEPOSIT'));
-  app.post('/api/valtex/withdraw', (req, res) => handleValtexCreateTransfer(req, res, 'WITHDRAWAL'));
-  app.post('/api/valtex/v1/transfers', (req, res) => handleValtexCreateTransfer(req, res));
-
-  app.get('/api/valtex/v1/transfers/:reference', async (req, res) => {
-    const ref = String(req.params.reference || '').trim();
-    const tx = mpesaTransactions.get(ref);
-    if (!tx || (tx.type !== 'VALTEX_DEPOSIT' && tx.type !== 'VALTEX_WITHDRAWAL' && tx.type !== 'VALTEX_TRANSFER')) {
-      return res.status(404).json({ ok: false, error: `Valtex transfer ${ref} not found.` });
-    }
-
-    const vcfg = getValtexConfig(req);
-    if (tx.status === 'PENDING' && vcfg.externalConfigured) {
-      try {
-        const upRes = await fetch(`${vcfg.valtexApiUrl}/v1/transfers/${encodeURIComponent(ref)}`, {
-          headers: { Authorization: `Bearer ${vcfg.valtexApiKey}` },
-        });
-        if (upRes.ok) {
-          const upData = (await upRes.json().catch(() => ({}))) as Record<string, any>;
-          applyValtexVerificationPayload(tx, {
-            statusRaw: upData.status,
-            receipt: upData.receipt || upData.mpesaReceipt || upData.confirmationCode,
-            message: upData.message,
-            amount: Number(upData.kesAmount || upData.usdAmount || tx.kesAmount),
-            source: 'VALTEX_API',
-          });
-        }
-      } catch {
-        // retain current status cleanly
-      }
-    }
-
-    return res.json({
-      ok: true,
-      transaction: tx,
-      reference: tx.id,
-      status: tx.status,
-      callbackVerified: Boolean(tx.callbackVerified),
-      mpesaReceipt: tx.mpesaReceipt,
-      message: tx.safaricomConfirmationText || tx.resultDesc,
-    });
-  });
-
-  app.post('/api/valtex/confirm', async (req, res) => {
-    const ref = String(req.body?.reference || req.body?.id || '').trim();
-    if (!ref) {
-      return res.status(400).json({ ok: false, error: 'Valtex transaction reference is required.' });
-    }
-    const tx = mpesaTransactions.get(ref);
-    if (!tx || (tx.type !== 'VALTEX_DEPOSIT' && tx.type !== 'VALTEX_WITHDRAWAL' && tx.type !== 'VALTEX_TRANSFER')) {
-      return res.status(404).json({ ok: false, error: `Valtex transaction ${ref} not found.` });
-    }
-
-    const vcfg = getValtexConfig(req);
-    if (tx.status === 'PENDING' && vcfg.externalConfigured) {
-      try {
-        const upRes = await fetch(`${vcfg.valtexApiUrl}/v1/transfers/${encodeURIComponent(ref)}`, {
-          headers: { Authorization: `Bearer ${vcfg.valtexApiKey}` },
-        });
-        if (upRes.ok) {
-          const upData = (await upRes.json().catch(() => ({}))) as Record<string, any>;
-          applyValtexVerificationPayload(tx, {
-            statusRaw: upData.status,
-            receipt: upData.receipt || upData.mpesaReceipt || upData.confirmationCode,
-            message: upData.message,
-            amount: Number(upData.kesAmount || upData.usdAmount || tx.kesAmount),
-            source: 'VALTEX_API',
-          });
-        }
-      } catch {
-        // ignore upstream transient failure
-      }
-    }
-
-    if (tx.status === 'COMPLETED' && tx.callbackVerified === true) {
-      return res.json({ ok: true, transaction: tx });
-    }
-    if (tx.status === 'REJECTED') {
-      return res.status(409).json({
-        ok: false,
-        status: 'REJECTED',
-        error: tx.resultDesc || 'Valtex rejected this transaction.',
-        transaction: tx,
-      });
-    }
-    return res.status(409).json({
-      ok: false,
-      awaitingValtexCallback: true,
-      status: 'PENDING',
-      error: `Valtex transaction ${ref} cannot be marked Confirmed until Valtex returns a verified payment confirmation via /api/valtex/callback or Valtex API.`,
-      transaction: tx,
-    });
-  });
-
-  app.post('/api/valtex/callback', (req, res) => {
-    const vcfg = getValtexConfig(req);
-    const bodyObj = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as Record<string, unknown>;
-    const dataObj =
-      typeof bodyObj.data === 'object' && bodyObj.data !== null ? (bodyObj.data as Record<string, unknown>) : {};
-    const merged: Record<string, unknown> = { ...dataObj, ...bodyObj };
-
-    const rawRef = merged.reference ?? merged.transactionId ?? merged.transaction_id;
-    const refStr = rawRef ? String(rawRef).trim() : undefined;
-
-    if (vcfg.valtexWebhookSecret) {
-      const sigHeader = String(
-        req.headers['x-valtex-signature'] || req.headers['x-webhook-signature'] || req.headers['x-signature'] || ''
-      ).trim();
-      const sigHex = sigHeader.replace(/^sha256=/i, '').trim().toLowerCase();
-      const rawBody = (req as Request & { rawBody?: string }).rawBody || JSON.stringify(req.body || {});
-      const expected = crypto.createHmac('sha256', vcfg.valtexWebhookSecret).update(rawBody).digest('hex').toLowerCase();
-      const isHex = /^[0-9a-f]{64}$/i.test(sigHex);
-      const validSig =
-        isHex &&
-        sigHex.length === expected.length &&
-        crypto.timingSafeEqual(Buffer.from(sigHex, 'hex'), Buffer.from(expected, 'hex'));
-
-      if (!validSig) {
-        const errMsg = 'Invalid X-Valtex-Signature HMAC header.';
-        const rawEntry = recordIncomingWebhook(req as Request & { rawBody?: string }, {
-          kind: 'VALTEX_CALLBACK',
-          endpoint: '/api/valtex/callback',
-          reference: refStr,
-          resultCode: '401_HMAC_INVALID',
-          resultDesc: errMsg,
-          matchedTransaction: false,
-        });
-        recordCashierDiagnostic({
-          channel: 'VALTEX',
-          method: 'POST',
-          endpoint: '/api/valtex/callback',
-          httpStatus: 401,
-          outcome: 'REJECTED',
-          reference: refStr,
-          summary: `${errMsg} (source ${rawEntry.sourceIp})`,
-          responsePayload: { ok: false, error: errMsg, signatureHeaderPresent: Boolean(sigHeader) },
-        });
-        return res.status(401).json({ ok: false, error: errMsg });
-      }
-    }
-
-    const statusRaw = merged.status ?? dataObj.status ?? merged.event;
-    const receiptRaw =
-      merged.receipt ??
-      merged.mpesaReceipt ??
-      merged.mpesa_receipt ??
-      merged.confirmationCode ??
-      merged.confirmation_code ??
-      merged.txId;
-    const receiptStr = receiptRaw ? String(receiptRaw).trim() : undefined;
-    const messageStr = merged.message ? String(merged.message) : undefined;
-    const amountRaw = merged.amount ?? merged.kesAmount ?? merged.kes_amount ?? merged.usdAmount ?? merged.usd_amount;
-    const amountNum = amountRaw !== undefined ? Number(amountRaw) : undefined;
-
-    let matchedTransaction = false;
-    let verificationError: string | undefined;
-    let outcome: ServerDiagOutcome = 'WARNING';
-
-    if (refStr && mpesaTransactions.has(refStr)) {
-      const existing = mpesaTransactions.get(refStr)!;
-      if (
-        existing.type === 'VALTEX_DEPOSIT' ||
-        existing.type === 'VALTEX_WITHDRAWAL' ||
-        existing.type === 'VALTEX_TRANSFER'
-      ) {
-        matchedTransaction = true;
-        const result = applyValtexVerificationPayload(existing, {
-          statusRaw,
-          receipt: receiptStr,
-          message: messageStr,
-          amount: amountNum,
-          source: 'VALTEX_CALLBACK',
-        });
-        verificationError = result.error;
-        outcome = existing.status === 'COMPLETED' ? 'OK' : existing.status === 'REJECTED' ? 'REJECTED' : 'WARNING';
-      }
-    }
-
-    const rawEntry = recordIncomingWebhook(req as Request & { rawBody?: string }, {
-      kind: 'VALTEX_CALLBACK',
-      endpoint: '/api/valtex/callback',
-      reference: refStr,
-      resultCode: statusRaw ? String(statusRaw) : undefined,
-      resultDesc: verificationError || messageStr,
-      mpesaReceipt: receiptStr,
-      matchedTransaction,
-    });
-
-    recordCashierDiagnostic({
-      channel: 'VALTEX',
-      method: 'POST',
-      endpoint: '/api/valtex/callback',
-      httpStatus: 200,
-      outcome,
-      reference: receiptStr || refStr,
-      summary:
-        verificationError ||
-        messageStr ||
-        `Valtex webhook POST (${matchedTransaction ? 'matched tx' : 'unmatched ref'}) from ${rawEntry.sourceIp}`,
-      responsePayload:
-        typeof req.body === 'object' && req.body !== null ? (req.body as Record<string, unknown>) : { raw: req.body },
-    });
-
-    return res.json({
-      ok: true,
-      matchedTransaction,
-      reference: refStr,
-      verificationError,
-    });
-  });
-
-  // PayHero Kenya API v2 Integration (Deposit STK Push, Withdrawal, & Money Transfer)
-  const getPayHeroConfig = (req: Request) => {
-    const rawApiUrl = (cleanEnvVar(process.env.PAYHERO_API_URL) || 'https://backend.payhero.co.ke')
-      .replace(/\/+$/, '')
-      .replace(/\/api\/v2$/i, '');
-    const normalizedApiUrl =
-      rawApiUrl && !/^https?:\/\//i.test(rawApiUrl) && /^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?(\/.*)?$/i.test(rawApiUrl)
-        ? `https://${rawApiUrl}`
-        : rawApiUrl;
-    const rawAuthToken = cleanEnvVar(process.env.PAYHERO_AUTH_TOKEN);
-    const apiUsername = cleanEnvVar(process.env.PAYHERO_API_USERNAME);
-    const apiPassword = cleanEnvVar(process.env.PAYHERO_API_PASSWORD);
-    const channelIdRaw = cleanEnvVar(process.env.PAYHERO_CHANNEL_ID);
-    const merchantAccountId = cleanEnvVar(process.env.PAYHERO_ACCOUNT_ID) || 'PAYHERO-NDERISKOOL';
-    const webhookSecret = cleanEnvVar(process.env.PAYHERO_WEBHOOK_SECRET);
-
-    let authHeader = '';
-    if (rawAuthToken) {
-      if (/^Basic\s+/i.test(rawAuthToken)) {
-        authHeader = `Basic ${rawAuthToken.replace(/^Basic\s+/i, '').trim()}`;
-      } else if (rawAuthToken.includes(':') && !rawAuthToken.endsWith('=')) {
-        authHeader = `Basic ${Buffer.from(rawAuthToken).toString('base64')}`;
-      } else {
-        authHeader = `Basic ${rawAuthToken}`;
-      }
-    } else if (apiUsername && apiPassword) {
-      authHeader = `Basic ${Buffer.from(`${apiUsername}:${apiPassword}`).toString('base64')}`;
-    }
-
-    const cfg = getDarajaConfig();
-    const publicBase = resolvePublicBaseUrl(req, cfg.appUrl, cfg.callbackBaseUrl);
-    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim().toLowerCase();
-    const hasHttpUrl = isValidHttpUrl(normalizedApiUrl);
-    const isSelfLoop =
-      hasHttpUrl &&
-      Boolean(
-        (reqHost && normalizedApiUrl.toLowerCase().includes(reqHost)) ||
-          (publicBase && normalizedApiUrl.toLowerCase().startsWith(publicBase.toLowerCase()))
-      );
-    const apiBaseUrl = hasHttpUrl && !isSelfLoop ? normalizedApiUrl : 'https://backend.payhero.co.ke';
-    const invalidApiUrl = Boolean(cleanEnvVar(process.env.PAYHERO_API_URL) && (!hasHttpUrl || isSelfLoop));
-    const apiConfigured = Boolean(authHeader);
-    const channelIdNum = channelIdRaw && /^\d+$/.test(channelIdRaw) ? Number(channelIdRaw) : undefined;
-    const channelIdConfigured = Boolean(channelIdRaw);
-    const apiWarning = invalidApiUrl
-      ? 'PAYHERO_API_URL in Secrets was invalid or self-referencing; defaulted to https://backend.payhero.co.ke.'
-      : apiConfigured && !channelIdConfigured
-      ? 'PAYHERO credentials active; set PAYHERO_CHANNEL_ID in Secrets for M-Pesa STK Push deposits.'
-      : null;
-
-    const baseSelf = publicBase || '';
-    return {
-      apiBaseUrl,
-      authHeader,
-      apiConfigured,
-      channelIdRaw,
-      channelIdNum,
-      channelIdConfigured,
-      merchantAccountId,
-      webhookSecret,
-      invalidApiUrl,
-      apiWarning,
-      publicBase,
-      urls: {
-        checkoutUrl: baseSelf ? `${baseSelf}/?cashier=payhero` : '/?cashier=payhero',
-        apiBaseUrl: baseSelf ? `${baseSelf}/api/payhero` : '/api/payhero',
-        depositUrl: baseSelf ? `${baseSelf}/api/payhero/deposit` : '/api/payhero/deposit',
-        withdrawUrl: baseSelf ? `${baseSelf}/api/payhero/withdraw` : '/api/payhero/withdraw',
-        transferUrl: baseSelf ? `${baseSelf}/api/payhero/transfer` : '/api/payhero/transfer',
-        callbackUrl: baseSelf ? `${baseSelf}/api/payhero/callback` : '/api/payhero/callback',
-        confirmUrl: baseSelf ? `${baseSelf}/api/payhero/confirm` : '/api/payhero/confirm',
-        walletUrl: baseSelf ? `${baseSelf}/api/payhero/wallet` : '/api/payhero/wallet',
-      },
-    };
-  };
-
-  const applyPayHeroVerificationPayload = (
-    tx: MpesaTxRecord,
-    params: {
-      statusRaw?: unknown;
-      successFlag?: unknown;
-      resultCode?: unknown;
-      receipt?: string;
-      message?: string;
-      amount?: number;
-      source: 'PAYHERO_CALLBACK' | 'PAYHERO_API';
-    }
-  ): { updated: boolean; validConfirmation: boolean; error?: string } => {
-    const st = String(params.statusRaw || '').trim().toUpperCase();
-    const receipt = params.receipt ? String(params.receipt).trim() : undefined;
-    const resultCodeNum =
-      params.resultCode !== undefined && params.resultCode !== null && String(params.resultCode).trim() !== ''
-        ? Number(params.resultCode)
-        : undefined;
-    const isRejected =
-      params.successFlag === false ||
-      ['FAILED', 'FAILURE', 'REJECTED', 'CANCELLED', 'CANCELED', 'DECLINED', 'REVERSED', 'ERROR'].includes(st) ||
-      (resultCodeNum !== undefined && !Number.isNaN(resultCodeNum) && resultCodeNum !== 0);
-    const isCompleted =
-      !isRejected &&
-      (['SUCCESS', 'SUCCEEDED', 'COMPLETED', 'COMPLETE', 'CONFIRMED', 'SETTLED', 'PAID'].includes(st) ||
-        params.successFlag === true ||
-        resultCodeNum === 0);
-
-    if (isRejected) {
-      tx.status = 'REJECTED';
-      tx.callbackVerified = true;
-      tx.verificationSource = params.source;
-      if (receipt) tx.mpesaReceipt = receipt;
-      if (params.resultCode !== undefined) tx.resultCode = String(params.resultCode);
-      tx.resultDesc = params.message || `PayHero reported transaction ${st ? st.toLowerCase() : 'failed'}.`;
-      tx.updatedAt = Date.now();
-      mpesaTransactions.set(tx.id, tx);
-      if (tx.payheroExternalRef) originatorToPrimaryId.set(tx.payheroExternalRef, tx.id);
-      if (tx.originatorConversationId) originatorToPrimaryId.set(tx.originatorConversationId, tx.id);
-      broadcastMpesaTxUpdate(tx);
-      return { updated: true, validConfirmation: true };
-    }
-
-    if (isCompleted) {
-      const hasValidReceipt = Boolean(receipt && receipt.length >= 4 && !receipt.startsWith('PING'));
-      const amountPositive =
-        params.amount !== undefined
-          ? !Number.isNaN(params.amount) && params.amount > 0
-          : tx.kesAmount > 0 || tx.usdAmount > 0;
-      if (!hasValidReceipt || !amountPositive) {
-        tx.resultDesc =
-          'PayHero reported Success without a valid provider/M-Pesa receipt code or positive amount; staying PENDING.';
-        tx.updatedAt = Date.now();
-        mpesaTransactions.set(tx.id, tx);
-        broadcastMpesaTxUpdate(tx);
-        return { updated: false, validConfirmation: false, error: tx.resultDesc };
-      }
-
-      tx.status = 'COMPLETED';
-      tx.callbackVerified = true;
-      tx.verificationSource = params.source;
-      tx.mpesaReceipt = receipt;
-      const kesVal = Number(tx.kesAmount || 0).toLocaleString();
-      const targetDisplay = tx.recipientPhone || tx.partyB || tx.phone;
-      const actionVerb =
-        tx.type === 'PAYHERO_DEPOSIT'
-          ? 'deposited from'
-          : tx.type === 'PAYHERO_TRANSFER'
-          ? 'transferred to'
-          : 'withdrawn to';
-      tx.safaricomConfirmationText =
-        params.message ||
-        `PayHero Confirmed (${receipt}): $${tx.usdAmount.toFixed(2)} USD (KES ${kesVal}) ${actionVerb} ${targetDisplay}.`;
-      tx.resultDesc = tx.safaricomConfirmationText;
-      tx.updatedAt = Date.now();
-      mpesaTransactions.set(tx.id, tx);
-      if (tx.payheroExternalRef) originatorToPrimaryId.set(tx.payheroExternalRef, tx.id);
-      broadcastMpesaTxUpdate(tx);
-      return { updated: true, validConfirmation: true };
-    }
-
-    if (params.message) {
-      tx.resultDesc = params.message;
-      tx.updatedAt = Date.now();
-      mpesaTransactions.set(tx.id, tx);
-    }
-    return { updated: false, validConfirmation: false };
-  };
-
-  const queryPayHeroTransactionStatus = async (
-    pcfg: ReturnType<typeof getPayHeroConfig>,
-    ref: string
-  ): Promise<{ ok: boolean; status?: string; receipt?: string; raw?: Record<string, any>; error?: string }> => {
-    if (!pcfg.apiConfigured) {
-      return { ok: false, error: 'PayHero API credentials not configured.' };
-    }
-    try {
-      const upstream = await fetch(
-        `${pcfg.apiBaseUrl}/api/v2/transaction-status?reference=${encodeURIComponent(ref)}`,
-        {
-          headers: {
-            Authorization: pcfg.authHeader,
-            'Content-Type': 'application/json',
-          },
-        }
-      );
-      const data = (await upstream.json().catch(() => ({}))) as Record<string, any>;
-      if (!upstream.ok) {
-        return {
-          ok: false,
-          error: String(data.message || data.error_message || data.error || `PayHero status HTTP ${upstream.status}`),
-          raw: data,
-        };
-      }
-      const receipt = data.provider_reference || data.third_party_reference || data.MpesaReceiptNumber || data.mpesa_receipt;
-      return {
-        ok: true,
-        status: data.status ? String(data.status) : data.success === true ? 'SUCCESS' : undefined,
-        receipt: receipt ? String(receipt) : undefined,
-        raw: data,
-      };
-    } catch (err: any) {
-      return { ok: false, error: err?.message || 'Unable to reach PayHero status API.' };
-    }
-  };
-
-  app.get('/api/payhero', (req, res) => {
-    const pcfg = getPayHeroConfig(req);
-    return res.json({
-      ok: true,
-      environment: 'production',
-      mode: pcfg.apiConfigured ? 'PAYHERO_API_V2' : 'PAYHERO_WEBHOOK_BRIDGE',
-      apiBaseUrl: pcfg.apiBaseUrl,
-      apiConfigured: pcfg.apiConfigured,
-      channelIdConfigured: pcfg.channelIdConfigured,
-      webhookSecretConfigured: Boolean(pcfg.webhookSecret),
-      merchantAccountId: pcfg.merchantAccountId,
-      callbackAuthGated: isPreviewAuthGatedUrl(pcfg.publicBase),
-      apiWarning: pcfg.apiWarning,
-      urls: pcfg.urls,
-    });
-  });
-
-  app.get('/api/payhero/status', (req, res) => {
-    const pcfg = getPayHeroConfig(req);
-    const seen = new Set<string>();
-    const payheroTxs = Array.from(mpesaTransactions.values()).filter((t) => {
-      if (t.type !== 'PAYHERO_DEPOSIT' && t.type !== 'PAYHERO_WITHDRAWAL' && t.type !== 'PAYHERO_TRANSFER') {
-        return false;
-      }
-      if (seen.has(t.id)) return false;
-      seen.add(t.id);
-      return true;
-    });
-    return res.json({
-      ok: true,
-      connected: true,
-      environment: 'production',
-      mode: pcfg.apiConfigured ? 'PAYHERO_API_V2' : 'PAYHERO_WEBHOOK_BRIDGE',
-      apiBaseUrl: pcfg.apiBaseUrl,
-      apiConfigured: pcfg.apiConfigured,
-      channelIdConfigured: pcfg.channelIdConfigured,
-      channelId: pcfg.channelIdRaw || undefined,
-      webhookSecretConfigured: Boolean(pcfg.webhookSecret),
-      merchantAccountId: pcfg.merchantAccountId,
-      callbackAuthGated: isPreviewAuthGatedUrl(pcfg.publicBase),
-      apiWarning: pcfg.apiWarning,
-      urls: pcfg.urls,
-      stats: {
-        total: payheroTxs.length,
-        pending: payheroTxs.filter((t) => t.status === 'PENDING').length,
-        confirmed: payheroTxs.filter((t) => t.status === 'COMPLETED' && t.callbackVerified === true).length,
-        rejected: payheroTxs.filter((t) => t.status === 'REJECTED').length,
-      },
-    });
-  });
-
-  app.get('/api/payhero/wallet', async (req, res) => {
-    const pcfg = getPayHeroConfig(req);
-    if (!pcfg.apiConfigured) {
-      return res.json({
-        ok: false,
-        apiConfigured: false,
-        error: 'PayHero API credentials (PAYHERO_AUTH_TOKEN or PAYHERO_API_USERNAME + PAYHERO_API_PASSWORD) not set in Secrets.',
-      });
-    }
-    try {
-      const upstream = await fetch(`${pcfg.apiBaseUrl}/api/v2/wallets?wallet_type=service_wallet`, {
-        headers: {
-          Authorization: pcfg.authHeader,
-          'Content-Type': 'application/json',
-        },
-      });
-      const data = (await upstream.json().catch(() => ({}))) as Record<string, any>;
-      if (!upstream.ok) {
-        return res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502).json({
-          ok: false,
-          apiConfigured: true,
-          error: String(data.message || data.error_message || data.error || `PayHero returned HTTP ${upstream.status}`),
-        });
-      }
-      const walletObj = Array.isArray(data) ? data[0] : data.wallet || data;
-      return res.json({
-        ok: true,
-        apiConfigured: true,
-        walletType: 'service_wallet',
-        balance: Number(walletObj?.balance ?? walletObj?.available_balance ?? 0),
-        currency: String(walletObj?.currency || 'KES'),
-        wallet: walletObj,
-      });
-    } catch (err: any) {
-      return res.status(502).json({
-        ok: false,
-        apiConfigured: true,
-        error: err?.message || 'Unable to query PayHero service wallet.',
-      });
-    }
-  });
-
-  app.get('/api/payhero/transactions', (_req, res) => {
-    const seen = new Set<string>();
-    const list = Array.from(mpesaTransactions.values())
-      .filter((t) => {
-        if (t.type !== 'PAYHERO_DEPOSIT' && t.type !== 'PAYHERO_WITHDRAWAL' && t.type !== 'PAYHERO_TRANSFER') {
-          return false;
-        }
-        if (seen.has(t.id)) return false;
-        seen.add(t.id);
-        return true;
-      })
-      .sort((a, b) => b.createdAt - a.createdAt);
-    return res.json({ ok: true, transactions: list });
-  });
-
-  const handlePayHeroAction = async (
-    req: Request,
-    res: Response,
-    forcedAction?: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER'
-  ) => {
-    const pcfg = getPayHeroConfig(req);
-    const body = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as Record<string, unknown>;
-    const rawAction = String(
-      forcedAction || body.action || body.direction || body.type || body.transferType || 'DEPOSIT'
-    )
-      .trim()
-      .toUpperCase();
-    const action: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER' =
-      rawAction === 'WITHDRAWAL' || rawAction === 'WITHDRAW' || rawAction === 'PAYOUT'
-        ? 'WITHDRAWAL'
-        : rawAction === 'TRANSFER' || rawAction === 'SEND' || rawAction === 'MONEY_TRANSFER'
-        ? 'TRANSFER'
-        : 'DEPOSIT';
-
-    const resolvedEndpoint =
-      action === 'DEPOSIT' ? '/api/payhero/deposit' : action === 'WITHDRAWAL' ? '/api/payhero/withdraw' : '/api/payhero/transfer';
-
-    const rawRail = String(body.transferRail || body.payment_type || body.channel || 'mobile')
-      .trim()
-      .toLowerCase();
-    const transferRail: 'mobile' | 'paybill' | 'till' | 'bank' =
-      rawRail === 'bank'
-        ? 'bank'
-        : rawRail === 'paybill'
-        ? 'paybill'
-        : rawRail === 'till' || rawRail === 'buygoods'
-        ? 'till'
-        : 'mobile';
-
-    const rawPhone = body.phone ?? body.phone_number ?? body.msisdn ?? body.phoneNumber ?? body.mobile;
-    const rawAccountNumber = String(body.accountNumber ?? body.account_number ?? body.partyB ?? body.recipientAccount ?? '').trim();
-    const rawAccountName = String(body.accountName ?? body.account_name ?? body.customerName ?? body.customer_name ?? 'Recipient').trim();
-    const rawBankCode = String(body.bankCode ?? body.bank_code ?? '').trim();
-    const rawNetworkCode = String(body.networkCode ?? body.network_code ?? '63902').trim();
-    const rawChannelOverride = body.channelId ?? body.channel_id;
-    const effectiveChannelId =
-      rawChannelOverride && /^\d+$/.test(String(rawChannelOverride).trim())
-        ? Number(String(rawChannelOverride).trim())
-        : pcfg.channelIdNum;
-
-    const rawCurrency = String(body.currency || 'USD').trim().toUpperCase();
-    const rawAmount = body.amount !== undefined ? Number(body.amount) : undefined;
-    const rawUsdAmount =
-      body.usdAmount !== undefined
-        ? Number(body.usdAmount)
-        : rawCurrency === 'KES' && rawAmount
-        ? Number((rawAmount / 129.5).toFixed(2))
-        : rawAmount;
-    const rawKesAmount =
-      body.kesAmount !== undefined
-        ? Number(body.kesAmount)
-        : rawCurrency === 'KES' && rawAmount
-        ? rawAmount
-        : undefined;
-
-    const amountUsd = Number(rawUsdAmount || 0);
-    if (!amountUsd || Number.isNaN(amountUsd) || amountUsd < 10) {
-      return res.status(400).json({ ok: false, error: 'Minimum PayHero transaction is $10.00 USD.' });
-    }
-    const amountKes = Math.round(Number(rawKesAmount || 0)) || Math.round(amountUsd * 129.5);
-
-    const parsedPhone = normalizeKenyanMsisdnServer(String(rawPhone || ''));
-    if (action !== 'TRANSFER' || transferRail === 'mobile') {
-      if (!parsedPhone) {
-        return res.status(400).json({
-          ok: false,
-          error: 'Valid Kenyan phone number is required for PayHero mobile settlement (e.g. 0728424076 or 254793950512).',
-        });
-      }
-    } else if (!rawAccountNumber || rawAccountNumber.length < 4) {
-      return res.status(400).json({
-        ok: false,
-        error: `Valid destination ${transferRail.toUpperCase()} account/till/paybill number is required for PayHero transfer.`,
-      });
-    } else if (transferRail === 'bank' && !rawBankCode) {
-      return res.status(400).json({
-        ok: false,
-        error: 'Bank code (bank_code) is required for PayHero bank transfers.',
-      });
-    }
-
-    const rawLoginInput = String(body.loginId || body.derivLoginId || '').trim();
-    const isStandalonePayHero = Boolean(
-      body.standalone === true ||
-        (action === 'TRANSFER' && (!rawLoginInput || rawLoginInput.toUpperCase() === 'STANDALONE')) ||
-        rawLoginInput.toUpperCase() === 'STANDALONE'
-    );
-    const resolvedLoginId = isStandalonePayHero ? undefined : rawLoginInput || undefined;
-    const externalRef = `PH-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-    const phoneDisplay = parsedPhone?.phone || rawAccountNumber;
-    const msisdnDisplay = parsedPhone?.msisdn || rawAccountNumber;
-    const targetLabel =
-      action === 'TRANSFER' && transferRail !== 'mobile'
-        ? `${transferRail.toUpperCase()} ${rawAccountNumber}${rawAccountName ? ` (${rawAccountName})` : ''}`
-        : phoneDisplay;
-
-    const txType: MpesaTxRecord['type'] =
-      action === 'DEPOSIT' ? 'PAYHERO_DEPOSIT' : action === 'WITHDRAWAL' ? 'PAYHERO_WITHDRAWAL' : 'PAYHERO_TRANSFER';
-
-    const forcePayHeroBridge = String(body.dispatchVia || '').toLowerCase() === 'bridge';
-    if (!forcePayHeroBridge && pcfg.apiConfigured && (action !== 'DEPOSIT' || effectiveChannelId)) {
-      try {
-        const upstreamUrl =
-          action === 'DEPOSIT' ? `${pcfg.apiBaseUrl}/api/v2/payments` : `${pcfg.apiBaseUrl}/api/v2/withdraw`;
-        const upstreamBody: Record<string, unknown> =
-          action === 'DEPOSIT'
-            ? {
-                amount: amountKes,
-                phone_number: msisdnDisplay,
-                channel_id: effectiveChannelId,
-                provider: 'm-pesa',
-                external_reference: externalRef,
-                customer_name: rawAccountName,
-                callback_url: pcfg.urls.callbackUrl,
-              }
-            : transferRail === 'bank'
-            ? {
-                amount: amountKes,
-                payment_type: 'bank',
-                channel: 'bank',
-                bank_code: rawBankCode,
-                account_number: rawAccountNumber,
-                account_name: rawAccountName,
-                external_reference: externalRef,
-                callback_url: pcfg.urls.callbackUrl,
-              }
-            : transferRail === 'paybill' || transferRail === 'till'
-            ? {
-                amount: amountKes,
-                payment_type: transferRail,
-                channel: transferRail,
-                network_code: rawNetworkCode || '63902',
-                account_number: rawAccountNumber,
-                account_reference: body.accountReference ? String(body.accountReference) : externalRef,
-                account_name: rawAccountName,
-                phone_number: parsedPhone?.msisdn,
-                external_reference: externalRef,
-                callback_url: pcfg.urls.callbackUrl,
-              }
-            : {
-                amount: amountKes,
-                payment_type: 'mobile',
-                channel: 'mobile',
-                provider: rawNetworkCode === '63903' ? 'airtel' : 'm-pesa',
-                network_code: rawNetworkCode || '63902',
-                phone_number: msisdnDisplay,
-                external_reference: externalRef,
-                callback_url: pcfg.urls.callbackUrl,
-              };
-
-        const upstream = await fetch(upstreamUrl, {
-          method: 'POST',
-          headers: {
-            Authorization: pcfg.authHeader,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(upstreamBody),
-          signal: AbortSignal.timeout(6500),
-        });
-        const upstreamData = (await upstream.json().catch(() => ({}))) as Record<string, any>;
-        if (!upstream.ok) {
-          const errMsg = String(
-            upstreamData.message || upstreamData.error_message || upstreamData.error || `PayHero API returned HTTP ${upstream.status}`
-          );
-          const payload = { ok: false, configured: true, status: 'REJECTED', error: errMsg };
-          recordCashierDiagnostic({
-            channel: 'PAYHERO',
-            method: 'POST',
-            endpoint: resolvedEndpoint,
-            httpStatus: 502,
-            outcome: 'REJECTED',
-            phoneOrTarget: targetLabel,
-            usdAmount: amountUsd,
-            kesAmount: amountKes,
-            reference: externalRef,
-            summary: errMsg,
-            responsePayload: upstreamData,
-          });
-          return res.status(502).json(payload);
-        }
-
-        const primaryRef = String(
-          upstreamData.reference || upstreamData.CheckoutRequestID || upstreamData.merchant_reference || externalRef
-        );
-        const record: MpesaTxRecord = {
-          id: primaryRef,
-          originatorConversationId: upstreamData.CheckoutRequestID ? String(upstreamData.CheckoutRequestID) : undefined,
-          type: txType,
-          standalone: isStandalonePayHero,
-          environment: 'production',
-          phone: msisdnDisplay,
-          recipientPhone: phoneDisplay,
-          recipientMsisdn: msisdnDisplay,
-          payheroChannelId: effectiveChannelId ? String(effectiveChannelId) : undefined,
-          payheroExternalRef: externalRef,
-          transferRail,
-          partyB: transferRail !== 'mobile' ? rawAccountNumber : undefined,
-          accountReference: body.accountReference ? String(body.accountReference) : externalRef,
-          usdAmount: amountUsd,
-          kesAmount: amountKes,
-          loginId: resolvedLoginId,
-          status: 'PENDING',
-          callbackVerified: false,
-          resultDesc: String(
-            upstreamData.message ||
-              `PayHero ${action.toLowerCase()} ${primaryRef} submitted (${targetLabel}). Awaiting PayHero confirmation.`
-          ),
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        };
-        mpesaTransactions.set(primaryRef, record);
-        originatorToPrimaryId.set(externalRef, primaryRef);
-        if (record.originatorConversationId) {
-          originatorToPrimaryId.set(record.originatorConversationId, primaryRef);
-        }
-
-        if (upstreamData.status || upstreamData.provider_reference) {
-          applyPayHeroVerificationPayload(record, {
-            statusRaw: upstreamData.status,
-            successFlag: upstreamData.success,
-            receipt: upstreamData.provider_reference || upstreamData.third_party_reference || upstreamData.MpesaReceiptNumber,
-            message: upstreamData.message,
-            amount: amountKes,
-            source: 'PAYHERO_API',
-          });
-        }
-
-        const payload = {
-          ok: true,
-          configured: true,
-          mode: 'PAYHERO_API_V2' as const,
-          action,
-          standalone: isStandalonePayHero,
-          transferRail,
-          status: record.status,
-          callbackVerified: Boolean(record.callbackVerified),
-          reference: primaryRef,
-          externalReference: externalRef,
-          transactionId: primaryRef,
-          mpesaReceipt: record.mpesaReceipt,
-          recipientPhone: phoneDisplay,
-          recipientMsisdn: msisdnDisplay,
-          targetLabel,
-          callbackUrl: pcfg.urls.callbackUrl,
-          message: record.resultDesc,
-        };
-        recordCashierDiagnostic({
-          channel: 'PAYHERO',
-          method: 'POST',
-          endpoint: resolvedEndpoint,
-          httpStatus: record.status === 'COMPLETED' ? 200 : 202,
-          outcome: record.status === 'COMPLETED' ? 'OK' : 'PENDING',
-          phoneOrTarget: targetLabel,
-          usdAmount: amountUsd,
-          kesAmount: amountKes,
-          reference: primaryRef,
-          summary: payload.message || `PayHero ${action.toLowerCase()} submitted`,
-          responsePayload: payload,
-        });
-        return res.status(record.status === 'COMPLETED' ? 200 : 202).json(payload);
-      } catch (err: any) {
-        return res.status(502).json({
-          ok: false,
-          configured: true,
-          error: err?.message || 'Unable to reach PayHero API v2.',
-        });
-      }
-    }
-
-    // Built-In PayHero Webhook Bridge (stays PENDING until PayHero callback or API status confirms)
-    const record: MpesaTxRecord = {
-      id: externalRef,
-      type: txType,
-      standalone: isStandalonePayHero,
-      environment: 'production',
-      phone: msisdnDisplay,
-      recipientPhone: phoneDisplay,
-      recipientMsisdn: msisdnDisplay,
-      payheroChannelId: effectiveChannelId ? String(effectiveChannelId) : pcfg.channelIdRaw || undefined,
-      payheroExternalRef: externalRef,
-      transferRail,
-      partyB: transferRail !== 'mobile' ? rawAccountNumber : undefined,
-      accountReference: body.accountReference ? String(body.accountReference) : externalRef,
-      usdAmount: amountUsd,
-      kesAmount: amountKes,
-      loginId: resolvedLoginId,
-      status: 'PENDING',
-      callbackVerified: false,
-      resultDesc: `PayHero ${action.toLowerCase()} ${externalRef} queued ($${amountUsd.toFixed(2)} USD / KES ${amountKes.toLocaleString()} -> ${targetLabel}). Awaiting PayHero confirmation at ${pcfg.urls.callbackUrl}.`,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    mpesaTransactions.set(externalRef, record);
-
-    const payload = {
-      ok: true,
-      configured: pcfg.apiConfigured,
-      builtInBridge: true,
-      mode: 'PAYHERO_WEBHOOK_BRIDGE' as const,
-      action,
-      standalone: isStandalonePayHero,
-      transferRail,
-      status: 'PENDING' as const,
-      callbackVerified: false,
-      reference: externalRef,
-      externalReference: externalRef,
-      transactionId: externalRef,
-      recipientPhone: phoneDisplay,
-      recipientMsisdn: msisdnDisplay,
-      targetLabel,
-      callbackUrl: pcfg.urls.callbackUrl,
-      message: record.resultDesc,
-    };
-    recordCashierDiagnostic({
-      channel: 'PAYHERO',
-      method: 'POST',
-      endpoint: resolvedEndpoint,
-      httpStatus: 202,
-      outcome: 'PENDING',
-      phoneOrTarget: targetLabel,
-      usdAmount: amountUsd,
-      kesAmount: amountKes,
-      reference: externalRef,
-      summary: record.resultDesc || `PayHero ${action.toLowerCase()} queued`,
-      responsePayload: payload,
-    });
-    return res.status(202).json(payload);
-  };
-
-  const handlePayHeroGetBridge = (req: Request, res: Response, action: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER') => {
-    const acceptHeader = String(req.headers.accept || '');
-    const wantsJson = String(req.query.format || '').toLowerCase() === 'json';
-    const prefersHtml = acceptHeader.includes('text/html') && !wantsJson;
-    const pcfg = getPayHeroConfig(req);
-
-    if (prefersHtml) {
-      const qs = new URLSearchParams();
-      qs.set('cashier', 'payhero');
-      qs.set('direction', action);
-      const qAmount = String(req.query.amount || req.query.usdAmount || '').trim();
-      const qPhone = String(req.query.phone || req.query.phone_number || req.query.msisdn || '').trim();
-      if (qAmount) qs.set('amount', qAmount);
-      if (qPhone) qs.set('phone', qPhone);
-      return res.redirect(302, `/?${qs.toString()}`);
-    }
-
-    const txType: MpesaTxRecord['type'] =
-      action === 'DEPOSIT' ? 'PAYHERO_DEPOSIT' : action === 'WITHDRAWAL' ? 'PAYHERO_WITHDRAWAL' : 'PAYHERO_TRANSFER';
-    const seen = new Set<string>();
-    const recent = Array.from(mpesaTransactions.values())
-      .filter((t) => {
-        if (t.type !== txType || seen.has(t.id)) return false;
-        seen.add(t.id);
-        return true;
-      })
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, 20);
-
-    return res.json({
-      ok: true,
-      environment: 'production',
-      action,
-      endpoint:
-        action === 'DEPOSIT'
-          ? '/api/payhero/deposit'
-          : action === 'WITHDRAWAL'
-          ? '/api/payhero/withdraw'
-          : '/api/payhero/transfer',
-      method: 'POST',
-      mode: pcfg.apiConfigured ? 'PAYHERO_API_V2' : 'PAYHERO_WEBHOOK_BRIDGE',
-      apiBaseUrl: pcfg.apiBaseUrl,
-      apiConfigured: pcfg.apiConfigured,
-      channelIdConfigured: pcfg.channelIdConfigured,
-      webhookSecretConfigured: Boolean(pcfg.webhookSecret),
-      callbackAuthGated: isPreviewAuthGatedUrl(pcfg.publicBase),
-      apiWarning: pcfg.apiWarning,
-      merchantAccountId: pcfg.merchantAccountId,
-      urls: pcfg.urls,
-      transactions: recent,
-    });
-  };
-
-  app.get('/api/payhero/deposit', (req, res) => handlePayHeroGetBridge(req, res, 'DEPOSIT'));
-  app.get('/api/payhero/withdraw', (req, res) => handlePayHeroGetBridge(req, res, 'WITHDRAWAL'));
-  app.get('/api/payhero/transfer', (req, res) => handlePayHeroGetBridge(req, res, 'TRANSFER'));
-
-  app.post('/api/payhero/deposit', (req, res) => handlePayHeroAction(req, res, 'DEPOSIT'));
-  app.post('/api/payhero/withdraw', (req, res) => handlePayHeroAction(req, res, 'WITHDRAWAL'));
-  app.post('/api/payhero/transfer', (req, res) => handlePayHeroAction(req, res, 'TRANSFER'));
-
-  app.get('/api/payhero/transaction-status/:reference', async (req, res) => {
-    const ref = String(req.params.reference || '').trim();
-    const mappedId = originatorToPrimaryId.get(ref);
-    const tx = mpesaTransactions.get(ref) || (mappedId ? mpesaTransactions.get(mappedId) : undefined);
-    if (
-      !tx ||
-      (tx.type !== 'PAYHERO_DEPOSIT' && tx.type !== 'PAYHERO_WITHDRAWAL' && tx.type !== 'PAYHERO_TRANSFER')
-    ) {
-      return res.status(404).json({ ok: false, error: `PayHero transaction ${ref} not found.` });
-    }
-
-    const pcfg = getPayHeroConfig(req);
-    if (tx.status === 'PENDING' && pcfg.apiConfigured) {
-      const probe = await queryPayHeroTransactionStatus(pcfg, tx.id);
-      if (probe.ok && probe.raw) {
-        applyPayHeroVerificationPayload(tx, {
-          statusRaw: probe.status,
-          successFlag: probe.raw.success,
-          receipt: probe.receipt,
-          message: probe.raw.message ? String(probe.raw.message) : undefined,
-          amount: tx.kesAmount,
-          source: 'PAYHERO_API',
-        });
-      }
-    }
-
-    return res.json({
-      ok: true,
-      transaction: tx,
-      reference: tx.id,
-      externalReference: tx.payheroExternalRef,
-      status: tx.status,
-      callbackVerified: Boolean(tx.callbackVerified),
-      mpesaReceipt: tx.mpesaReceipt,
-      message: tx.safaricomConfirmationText || tx.resultDesc,
-    });
-  });
-
-  app.post('/api/payhero/confirm', async (req, res) => {
-    const ref = String(req.body?.reference || req.body?.id || '').trim();
-    if (!ref) {
-      return res.status(400).json({ ok: false, error: 'PayHero transaction reference is required.' });
-    }
-    const mappedId = originatorToPrimaryId.get(ref);
-    const tx = mpesaTransactions.get(ref) || (mappedId ? mpesaTransactions.get(mappedId) : undefined);
-    if (
-      !tx ||
-      (tx.type !== 'PAYHERO_DEPOSIT' && tx.type !== 'PAYHERO_WITHDRAWAL' && tx.type !== 'PAYHERO_TRANSFER')
-    ) {
-      return res.status(404).json({ ok: false, error: `PayHero transaction ${ref} not found.` });
-    }
-
-    const pcfg = getPayHeroConfig(req);
-    if (tx.status === 'PENDING' && pcfg.apiConfigured) {
-      const probe = await queryPayHeroTransactionStatus(pcfg, tx.id);
-      if (probe.ok && probe.raw) {
-        applyPayHeroVerificationPayload(tx, {
-          statusRaw: probe.status,
-          successFlag: probe.raw.success,
-          receipt: probe.receipt,
-          message: probe.raw.message ? String(probe.raw.message) : undefined,
-          amount: tx.kesAmount,
-          source: 'PAYHERO_API',
-        });
-      }
-    }
-
-    if (tx.status === 'COMPLETED' && tx.callbackVerified === true) {
-      return res.json({ ok: true, transaction: tx });
-    }
-    if (tx.status === 'REJECTED') {
-      return res.status(409).json({
-        ok: false,
-        status: 'REJECTED',
-        error: tx.resultDesc || 'PayHero rejected this transaction.',
-        transaction: tx,
-      });
-    }
-    return res.status(409).json({
-      ok: false,
-      awaitingPayheroCallback: true,
-      status: 'PENDING',
-      error: `PayHero transaction ${ref} is PENDING until PayHero API status or /api/payhero/callback confirms settlement.`,
-      transaction: tx,
-    });
-  });
-
-  app.get('/api/payhero/callback', (req, res) => {
-    const pcfg = getPayHeroConfig(req);
-    const recentWebhooks = incomingWebhookCallbacks
-      .filter((w) => w.kind === 'PAYHERO_CALLBACK')
-      .slice(0, 10)
-      .map((w) => ({
-        id: w.id,
-        receivedAt: w.receivedAt,
-        reference: w.reference,
-        resultCode: w.resultCode,
-        resultDesc: w.resultDesc,
-        mpesaReceipt: w.mpesaReceipt,
-        matchedTransaction: w.matchedTransaction,
-        sourceIp: w.sourceIp,
-      }));
-    return res.json({
-      ok: true,
-      environment: 'production',
-      endpoint: '/api/payhero/callback',
-      method: 'POST',
-      merchantAccountId: pcfg.merchantAccountId,
-      mode: pcfg.apiConfigured ? 'PAYHERO_API_V2' : 'PAYHERO_WEBHOOK_BRIDGE',
-      webhookSecretConfigured: Boolean(pcfg.webhookSecret),
-      callbackAuthGated: isPreviewAuthGatedUrl(pcfg.publicBase),
-      urls: pcfg.urls,
-      recentWebhooks,
-    });
-  });
-
-  app.post('/api/payhero/callback', (req, res) => {
-    const pcfg = getPayHeroConfig(req);
-    const bodyObj = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as Record<string, unknown>;
-    const respObj =
-      typeof bodyObj.response === 'object' && bodyObj.response !== null
-        ? (bodyObj.response as Record<string, unknown>)
-        : {};
-    const merged: Record<string, unknown> = { ...respObj, ...bodyObj };
-
-    const candidates = [
-      merged.ExternalReference,
-      merged.external_reference,
-      merged.reference,
-      merged.CheckoutRequestID,
-      merged.checkout_request_id,
-      merged.transaction_id,
-    ]
-      .filter(Boolean)
-      .map((v) => String(v).trim());
-    const refStr = candidates[0];
-
-    if (pcfg.webhookSecret) {
-      const sigHeader = String(
-        req.headers['x-payhero-signature'] || req.headers['x-webhook-signature'] || req.headers['x-signature'] || ''
-      ).trim();
-      const sigHex = sigHeader.replace(/^sha256=/i, '').trim().toLowerCase();
-      const rawBody = (req as Request & { rawBody?: string }).rawBody || JSON.stringify(req.body || {});
-      const expected = crypto.createHmac('sha256', pcfg.webhookSecret).update(rawBody).digest('hex').toLowerCase();
-      const isHex = /^[0-9a-f]{64}$/i.test(sigHex);
-      const validSig =
-        (isHex &&
-          sigHex.length === expected.length &&
-          crypto.timingSafeEqual(Buffer.from(sigHex, 'hex'), Buffer.from(expected, 'hex'))) ||
-        sigHeader === pcfg.webhookSecret;
-
-      if (!validSig) {
-        const errMsg = 'Invalid PayHero webhook signature header.';
-        const rawEntry = recordIncomingWebhook(req as Request & { rawBody?: string }, {
-          kind: 'PAYHERO_CALLBACK',
-          endpoint: '/api/payhero/callback',
-          reference: refStr,
-          resultCode: '401_HMAC_INVALID',
-          resultDesc: errMsg,
-          matchedTransaction: false,
-        });
-        recordCashierDiagnostic({
-          channel: 'PAYHERO',
-          method: 'POST',
-          endpoint: '/api/payhero/callback',
-          httpStatus: 401,
-          outcome: 'REJECTED',
-          reference: refStr,
-          summary: `${errMsg} (source ${rawEntry.sourceIp})`,
-          responsePayload: { ok: false, error: errMsg, signatureHeaderPresent: Boolean(sigHeader) },
-        });
-        return res.status(401).json({ ok: false, error: errMsg });
-      }
-    }
-
-    const statusRaw = merged.Status ?? merged.status ?? bodyObj.status;
-    const resultCodeRaw = merged.ResultCode ?? merged.result_code;
-    const receiptRaw =
-      merged.MpesaReceiptNumber ??
-      merged.provider_reference ??
-      merged.third_party_reference ??
-      merged.receipt ??
-      merged.mpesaReceipt;
-    const receiptStr = receiptRaw ? String(receiptRaw).trim() : undefined;
-    const messageStr = merged.ResultDesc
-      ? String(merged.ResultDesc)
-      : merged.message
-      ? String(merged.message)
-      : undefined;
-    const amountRaw = merged.Amount ?? merged.amount ?? merged.kesAmount;
-    const amountNum = amountRaw !== undefined ? Number(amountRaw) : undefined;
-
-    let matchedTx: MpesaTxRecord | undefined;
-    for (const c of candidates) {
-      const mapped = originatorToPrimaryId.get(c);
-      const found = mpesaTransactions.get(c) || (mapped ? mpesaTransactions.get(mapped) : undefined);
-      if (
-        found &&
-        (found.type === 'PAYHERO_DEPOSIT' || found.type === 'PAYHERO_WITHDRAWAL' || found.type === 'PAYHERO_TRANSFER')
-      ) {
-        matchedTx = found;
-        break;
-      }
-    }
-
-    let matchedTransaction = false;
-    let verificationError: string | undefined;
-    let outcome: ServerDiagOutcome = 'WARNING';
-
-    if (matchedTx) {
-      matchedTransaction = true;
-      const result = applyPayHeroVerificationPayload(matchedTx, {
-        statusRaw,
-        successFlag: bodyObj.status === true ? true : bodyObj.status === false ? false : undefined,
-        resultCode: resultCodeRaw,
-        receipt: receiptStr,
-        message: messageStr,
-        amount: amountNum,
-        source: 'PAYHERO_CALLBACK',
-      });
-      verificationError = result.error;
-      outcome = matchedTx.status === 'COMPLETED' ? 'OK' : matchedTx.status === 'REJECTED' ? 'REJECTED' : 'WARNING';
-    }
-
-    const rawEntry = recordIncomingWebhook(req as Request & { rawBody?: string }, {
-      kind: 'PAYHERO_CALLBACK',
-      endpoint: '/api/payhero/callback',
-      reference: refStr,
-      resultCode: resultCodeRaw !== undefined ? String(resultCodeRaw) : statusRaw ? String(statusRaw) : undefined,
-      resultDesc: verificationError || messageStr,
-      mpesaReceipt: receiptStr,
-      matchedTransaction,
-    });
-
-    recordCashierDiagnostic({
-      channel: 'PAYHERO',
-      method: 'POST',
-      endpoint: '/api/payhero/callback',
-      httpStatus: 200,
-      outcome,
-      reference: receiptStr || refStr,
-      summary:
-        verificationError ||
-        messageStr ||
-        `PayHero callback POST (${matchedTransaction ? 'matched tx' : 'unmatched ref'}) from ${rawEntry.sourceIp}`,
-      responsePayload:
-        typeof req.body === 'object' && req.body !== null ? (req.body as Record<string, unknown>) : { raw: req.body },
-    });
-
-    return res.json({
-      ok: true,
-      matchedTransaction,
-      reference: matchedTx?.id || refStr,
-      verificationError,
-    });
-  });
-
   // KCB Bank Kenya (KCB App / KCB Buni Open Banking API & Paybill 522522) Direct Transfer Integration
   let kcbCachedToken: { token: string; expiresAt: number; cacheKey: string; baseUrl: string } | null = null;
+  let lastKcbOAuthFailure: { error: string; checkedAt: number } | null = null;
 
   const getKcbConfig = (req: Request) => {
     const rawEnv = cleanEnvVar(process.env.KCB_BUNI_ENV).toLowerCase();
@@ -6156,7 +4503,6 @@ async function startServer() {
     const webhookSecret = cleanEnvVar(process.env.KCB_WEBHOOK_SECRET);
 
     const cfg = getDarajaConfig();
-    const pcfg = getPayHeroConfig(req);
     const publicBase = resolvePublicBaseUrl(req, cfg.appUrl, cfg.callbackBaseUrl);
     const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim().toLowerCase();
     const hasHttpUrl = Boolean(parsedBuniBaseUrl);
@@ -6172,8 +4518,7 @@ async function startServer() {
     const buniPartial = Boolean((consumerKey || consumerSecret) && !debitAccountNumber);
     const darajaB2bConfigured = cfg.b2bConfigured || cfg.b2cConfigured;
     const darajaStkConfigured = cfg.stkConfigured;
-    const payheroBank01Ready = pcfg.apiConfigured;
-    const ibankConnected = buniConfigured || darajaB2bConfigured || payheroBank01Ready || darajaStkConfigured;
+    const ibankConnected = buniConfigured || darajaB2bConfigured || darajaStkConfigured;
 
     const maskAccount = (acct: string): string => {
       if (!acct) return '';
@@ -6181,13 +4526,11 @@ async function startServer() {
       return `${acct.slice(0, 2)}${'*'.repeat(Math.max(2, acct.length - 6))}${acct.slice(-4)}`;
     };
 
-    const activeMode: 'KCB_BUNI_API' | 'DARAJA_B2B_522522' | 'PAYHERO_BANK_01' | 'KCB_WEBHOOK_BRIDGE' =
+    const activeMode: 'KCB_BUNI_API' | 'DARAJA_B2B_522522' | 'KCB_WEBHOOK_BRIDGE' =
       buniConfigured
         ? 'KCB_BUNI_API'
         : darajaB2bConfigured
         ? 'DARAJA_B2B_522522'
-        : payheroBank01Ready
-        ? 'PAYHERO_BANK_01'
         : 'KCB_WEBHOOK_BRIDGE';
 
     const warningParts: string[] = [];
@@ -6221,7 +4564,6 @@ async function startServer() {
       buniConfigured,
       darajaB2bConfigured,
       darajaStkConfigured,
-      payheroBank01Ready,
       ibankConnected,
       activeMode,
       apiWarning,
@@ -6334,6 +4676,7 @@ async function startServer() {
             expiresAt: expiresAtMs,
             cacheKey,
           };
+          lastKcbOAuthFailure = null;
           return {
             ok: true,
             token: tokenStr,
@@ -6350,10 +4693,93 @@ async function startServer() {
         attemptErrors.push(`${candidate.label}: ${err?.message || 'unreachable'}`);
       }
     }
+    const errOut =
+      attemptErrors.length > 0 ? attemptErrors.join(' | ') : 'Unable to reach KCB Buni OAuth endpoint.';
+    lastKcbOAuthFailure = { error: errOut, checkedAt: Date.now() };
     return {
       ok: false,
-      error: attemptErrors.length > 0 ? attemptErrors.join(' | ') : 'Unable to reach KCB Buni OAuth endpoint.',
+      error: errOut,
     };
+  };
+
+  const buildKcbWaitingReasons = (
+    kcfg: ReturnType<typeof getKcbConfig>,
+    tx?: MpesaTxRecord,
+    upstreamNotes?: string[]
+  ): string[] => {
+    if (tx && (tx.status === 'COMPLETED' || tx.status === 'REJECTED')) {
+      return [];
+    }
+    const reasons: string[] = [];
+    const darajaCfg = getWithdrawalDarajaConfig();
+    const authGated = isPreviewAuthGatedUrl(kcfg.publicBase);
+
+    if (authGated) {
+      const rawCallbackEnv = cleanEnvVar(process.env.MPESA_CALLBACK_BASE_URL);
+      const invalidSecretNote =
+        rawCallbackEnv && !normalizeCallbackBaseUrlInput(rawCallbackEnv)
+          ? `${describeInvalidCallbackUrlReason(rawCallbackEnv)} Falling back: `
+          : '';
+      reasons.push(
+        `Callback URL is auth-gated: ${invalidSecretNote}ResultURL & KCB callback point to "${kcfg.publicBase || 'localhost'}", which requires AI Studio login. Safaricom Daraja (/api/mpesa/b2b-result, /api/mpesa/tx-status-result) and KCB Buni (/api/kcb/callback) webhooks are blocked from delivering confirmation.`
+      );
+    } else if (kcfg.publicBase && !/^https:\/\//i.test(kcfg.publicBase)) {
+      reasons.push(
+        `Callback base URL ("${kcfg.publicBase}") is not HTTPS — Safaricom Daraja Production and KCB Buni reject plain http:// webhook URLs.`
+      );
+    }
+
+    if (tx?.lastProbeError) {
+      reasons.push(tx.lastProbeError);
+    }
+
+    if (Array.isArray(upstreamNotes) && upstreamNotes.length > 0) {
+      reasons.push(`Primary gateway fallback note: ${upstreamNotes.join(' | ')}`);
+    }
+
+    if (kcfg.apiWarning) {
+      reasons.push(kcfg.apiWarning);
+    }
+
+    if (lastKcbOAuthFailure && (kcfg.buniOauthReady || tx?.kcbUpstreamProvider === 'KCB_BUNI')) {
+      reasons.push(
+        `KCB Buni OAuth2 failed (${lastKcbOAuthFailure.error}) — direct KCB IFT / Vooma / PesaLink transfers cannot authenticate with KCB Buni.`
+      );
+    }
+
+    if (tx?.kcbUpstreamProvider === 'KCB_BUNI') {
+      reasons.push(
+        `Awaiting asynchronous KCB Buni Funds Transfer IPN/callback at ${kcfg.urls.callbackUrl} with a valid FT bank reference.`
+      );
+    }
+
+    if (tx?.kcbUpstreamProvider === 'DARAJA_B2B') {
+      reasons.push(
+        `Safaricom Daraja B2B (BusinessPayBill -> Paybill 522522, PartyA #${darajaCfg.b2bShortcode || darajaCfg.storeNumber || darajaCfg.shortcode}) queued the request asynchronously and has not yet delivered a verified receipt callback to ${kcfg.publicBase}/api/mpesa/b2b-result.`
+      );
+    } else if (tx && !tx.kcbUpstreamProvider) {
+      reasons.push(
+        `Queued in local KCB Webhook Bridge (${tx.id}) without an active bank/Daraja payout dispatch; awaiting a signed POST webhook at ${kcfg.urls.ipnUrl}.`
+      );
+    }
+
+    if (kcfg.kcbPaybill && kcfg.kcbPaybill !== '522522') {
+      reasons.push(
+        `KCB_PAYBILL in Secrets is set to "${kcfg.kcbPaybill}" (official KCB Bank Kenya M-Pesa Paybill is 522522; Daraja B2B overrides KCB Paybill transfers to 522522).`
+      );
+    }
+
+    if (!tx && !kcfg.buniConfigured && !kcfg.darajaB2bConfigured) {
+      reasons.push(
+        'Neither KCB Buni API (KCB_CONSUMER_KEY, KCB_CONSUMER_SECRET, KCB_DEBIT_ACCOUNT) nor Safaricom Daraja B2B credentials are active for automated payouts.'
+      );
+    }
+
+    reasons.push(
+      'Strict confirmation lock: status stays PENDING (waiting) until a real bank FT or Safaricom M-Pesa receipt callback (callbackVerified=true) is received.'
+    );
+
+    return Array.from(new Set(reasons));
   };
 
   const applyKcbVerificationPayload = (
@@ -6400,11 +4826,13 @@ async function startServer() {
 
     if (isRejected) {
       tx.status = 'REJECTED';
+      tx.waitingReasons = [];
       tx.callbackVerified = true;
       tx.verificationSource = params.source;
       if (receipt) tx.mpesaReceipt = receipt;
       if (rcStr) tx.resultCode = rcStr;
       tx.resultDesc = params.message || `KCB transfer reported ${st ? st.toLowerCase() : 'failed'}.`;
+      appendTxLifecycleEvent(tx, 'REJECTED', 'KCB Transfer Rejected', tx.resultDesc, params.source);
       tx.updatedAt = Date.now();
       mpesaTransactions.set(tx.id, tx);
       if (tx.originatorConversationId) originatorToPrimaryId.set(tx.originatorConversationId, tx.id);
@@ -6421,6 +4849,7 @@ async function startServer() {
       if (!hasValidReceipt || !amountPositive) {
         tx.resultDesc =
           'KCB reported completion without a valid KCB bank/M-Pesa transaction reference or positive amount; staying PENDING.';
+        appendTxLifecycleEvent(tx, 'PROCESSING', 'Awaiting Verified KCB Receipt', tx.resultDesc, params.source);
         tx.updatedAt = Date.now();
         mpesaTransactions.set(tx.id, tx);
         broadcastMpesaTxUpdate(tx);
@@ -6428,6 +4857,7 @@ async function startServer() {
       }
 
       tx.status = 'COMPLETED';
+      tx.waitingReasons = [];
       tx.callbackVerified = true;
       tx.verificationSource = params.source;
       tx.mpesaReceipt = receipt;
@@ -6443,6 +4873,13 @@ async function startServer() {
         params.message ||
         `KCB iBank Confirmed (${receipt}): $${tx.usdAmount.toFixed(2)} USD (KES ${kesVal}) ${actionVerb}.`;
       tx.resultDesc = tx.safaricomConfirmationText;
+      appendTxLifecycleEvent(
+        tx,
+        'COMPLETED',
+        tx.type === 'KCB_DEPOSIT' ? 'KCB-to-Deriv Transfer Completed' : 'KCB Settlement Completed',
+        tx.safaricomConfirmationText,
+        params.source
+      );
       tx.updatedAt = Date.now();
       mpesaTransactions.set(tx.id, tx);
       if (tx.originatorConversationId) originatorToPrimaryId.set(tx.originatorConversationId, tx.id);
@@ -6452,8 +4889,10 @@ async function startServer() {
 
     if (params.message) {
       tx.resultDesc = params.message;
+      const appended = appendTxLifecycleEvent(tx, 'PROCESSING', 'KCB Gateway Processing', params.message, params.source);
       tx.updatedAt = Date.now();
       mpesaTransactions.set(tx.id, tx);
+      if (appended) broadcastMpesaTxUpdate(tx);
     }
     return { updated: false, validConfirmation: false };
   };
@@ -6470,7 +4909,6 @@ async function startServer() {
       buniConfigured: kcfg.buniConfigured,
       darajaB2bConfigured: kcfg.darajaB2bConfigured,
       darajaStkConfigured: kcfg.darajaStkConfigured,
-      payheroBank01Ready: kcfg.payheroBank01Ready,
       ibankConnected: kcfg.ibankConnected,
       debitAccountMasked: kcfg.debitAccountMasked,
       ibankAccountMasked: kcfg.ibankAccountMasked,
@@ -6484,6 +4922,49 @@ async function startServer() {
     });
   });
 
+  app.post('/api/kcb/config', (req, res) => {
+    const body = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as Record<string, unknown>;
+    const nextEnv =
+      body.environment === 'sandbox' ? 'sandbox' : body.environment === 'production' ? 'production' : '';
+    const nextPaybill = cleanEnvVar(String(body.kcbPaybill ?? ''));
+    const nextBaseUrl = cleanEnvVar(String(body.buniBaseUrl ?? '')).replace(/\/+$/, '');
+
+    if (nextPaybill && !/^\d{5,8}$/.test(nextPaybill)) {
+      return res.status(400).json({ ok: false, error: 'KCB Paybill must be 5–8 digits (e.g. 522522).' });
+    }
+    if (nextBaseUrl && !/^https:\/\/[a-z0-9.-]+/i.test(nextBaseUrl)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'KCB Buni Base URL must be a valid https:// URL (e.g. https://api.buni.kcbgroup.com).',
+      });
+    }
+
+    const updates: Record<string, string | null> = {};
+    if (nextEnv) updates.KCB_BUNI_ENV = nextEnv;
+    if (nextPaybill) updates.KCB_PAYBILL = nextPaybill;
+    if (nextBaseUrl) updates.KCB_BUNI_BASE_URL = nextBaseUrl;
+    saveRuntimeNonSecretOverrides(updates);
+
+    const kcfg = getKcbConfig(req);
+    recordCashierDiagnostic({
+      channel: 'KCB_BANK',
+      method: 'POST',
+      endpoint: '/api/kcb/config',
+      httpStatus: 200,
+      outcome: 'OK',
+      summary: `Updated KCB non-secret config: BaseURL=${kcfg.buniBaseUrl}, Paybill=${kcfg.kcbPaybill}, Env=${kcfg.env}`,
+    });
+    return res.json({
+      ok: true,
+      environment: kcfg.env,
+      mode: kcfg.activeMode,
+      buniBaseUrl: kcfg.buniBaseUrl,
+      kcbPaybill: kcfg.kcbPaybill,
+      apiWarning: kcfg.apiWarning,
+      waitingReasons: buildKcbWaitingReasons(kcfg),
+    });
+  });
+
   app.get('/api/kcb/status', (req, res) => {
     const kcfg = getKcbConfig(req);
     const seen = new Set<string>();
@@ -6492,6 +4973,7 @@ async function startServer() {
       seen.add(t.id);
       return true;
     });
+    const waitingReasons = buildKcbWaitingReasons(kcfg);
     return res.json({
       ok: true,
       connected: true,
@@ -6502,9 +4984,9 @@ async function startServer() {
       ibankPortalUrl: kcfg.ibankPortalUrl,
       buniOauthReady: kcfg.buniOauthReady,
       buniConfigured: kcfg.buniConfigured,
+      buniOauthError: lastKcbOAuthFailure?.error || null,
       darajaB2bConfigured: kcfg.darajaB2bConfigured,
       darajaStkConfigured: kcfg.darajaStkConfigured,
-      payheroBank01Ready: kcfg.payheroBank01Ready,
       debitAccountMasked: kcfg.debitAccountMasked,
       ibankAccountMasked: kcfg.ibankAccountMasked,
       webhookSecretConfigured: Boolean(kcfg.webhookSecret),
@@ -6513,6 +4995,7 @@ async function startServer() {
       merchantId: kcfg.merchantId,
       callbackAuthGated: isPreviewAuthGatedUrl(kcfg.publicBase),
       apiWarning: kcfg.apiWarning,
+      waitingReasons,
       urls: kcfg.urls,
       stats: {
         total: kcbTxs.length,
@@ -6635,7 +5118,21 @@ async function startServer() {
 
   app.post('/api/kcb/account-inquiry', async (req, res) => {
     const kcfg = getKcbConfig(req);
-    const rawTarget = String(req.body?.accountNumber || kcfg.ibankAccountNumber || kcfg.debitAccountNumber || '')
+    const presetRaw = String(req.body?.targetPreset || '').trim().toUpperCase();
+    const preferDebit =
+      req.body?.useConfiguredDebitAccount === true ||
+      presetRaw === 'DEBIT_ACCOUNT' ||
+      presetRaw === 'KCB_DEBIT';
+    const preferIbank = presetRaw === 'IBANK_ACCOUNT' || presetRaw === 'KCB_IBANK';
+    const rawTarget = String(
+      req.body?.accountNumber ||
+        (preferDebit
+          ? kcfg.debitAccountNumber || kcfg.ibankAccountNumber
+          : preferIbank
+          ? kcfg.ibankAccountNumber || kcfg.debitAccountNumber
+          : kcfg.ibankAccountNumber || kcfg.debitAccountNumber) ||
+        ''
+    )
       .trim()
       .replace(/\s+/g, '');
 
@@ -6823,7 +5320,6 @@ async function startServer() {
       buniConfigured: kcfg.buniConfigured,
       darajaB2bConfigured: kcfg.darajaB2bConfigured,
       darajaStkConfigured: kcfg.darajaStkConfigured,
-      payheroBank01Ready: kcfg.payheroBank01Ready,
       kcbPaybill: kcfg.kcbPaybill,
       urls: kcfg.urls,
       transactions: recent,
@@ -6874,14 +5370,32 @@ async function startServer() {
       return res.status(400).json({ ok: false, error: `Minimum KCB iBank ${action.toLowerCase()} is $10.00 USD.` });
     }
 
+    const targetPresetRaw = String(body.targetPreset || '').trim().toUpperCase();
+    const useConfiguredDebit =
+      body.useConfiguredDebitAccount === true ||
+      targetPresetRaw === 'DEBIT_ACCOUNT' ||
+      targetPresetRaw === 'KCB_DEBIT';
+    const useConfiguredIbank = targetPresetRaw === 'IBANK_ACCOUNT' || targetPresetRaw === 'KCB_IBANK';
+
     const accountNumberInput = String(
       body.accountNumber || body.creditAccountNumber || body.kcbAccount || ''
     )
       .trim()
       .replace(/\s+/g, '');
-    const accountNumber =
-      accountNumberInput ||
-      (action === 'DEPOSIT' ? kcfg.ibankAccountNumber || kcfg.merchantId : '');
+    const accountNumber = useConfiguredDebit
+      ? kcfg.debitAccountNumber || kcfg.ibankAccountNumber || accountNumberInput
+      : useConfiguredIbank
+      ? kcfg.ibankAccountNumber || kcfg.debitAccountNumber || accountNumberInput
+      : accountNumberInput || (action === 'DEPOSIT' ? kcfg.ibankAccountNumber || kcfg.merchantId : '');
+    const sourceAccountOverride = String(body.sourceAccountNumber || body.debitAccountNumber || '')
+      .trim()
+      .replace(/\s+/g, '');
+    const resolvedDebitSource =
+      sourceAccountOverride ||
+      (useConfiguredDebit && kcfg.ibankAccountNumber && kcfg.ibankAccountNumber !== kcfg.debitAccountNumber
+        ? kcfg.ibankAccountNumber
+        : kcfg.debitAccountNumber);
+
     const accountName = String(body.accountName || body.beneficiaryName || '').trim();
     const rawLoginInput = String(body.loginId || body.derivLoginId || '').trim();
     const isStandaloneKcb = Boolean(
@@ -6903,7 +5417,9 @@ async function startServer() {
     } else if (action !== 'DEPOSIT' && !/^[A-Za-z0-9-]{6,20}$/.test(accountNumber)) {
       return res.status(400).json({
         ok: false,
-        error: 'Valid KCB iBank Account Number (6–20 alphanumeric/digit characters) is required.',
+        error: useConfiguredDebit
+          ? 'KCB_DEBIT_ACCOUNT is not configured in Secrets. Enter a custom 6–20 digit KCB account number or set KCB_DEBIT_ACCOUNT.'
+          : 'Valid KCB iBank Account Number (6–20 alphanumeric/digit characters) is required.',
       });
     } else if (accountNumber && !/^[A-Za-z0-9-]{4,24}$/.test(accountNumber)) {
       return res.status(400).json({
@@ -6912,9 +5428,20 @@ async function startServer() {
       });
     }
 
+    const maskedPresetDisplay =
+      accountNumber && accountNumber === kcfg.debitAccountNumber
+        ? kcfg.debitAccountMasked
+        : accountNumber && accountNumber === kcfg.ibankAccountNumber
+        ? kcfg.ibankAccountMasked
+        : '';
+
     const targetAccountDisplay =
       kcbRail === 'kcb_vooma' && parsedPhone
         ? parsedPhone.phone
+        : maskedPresetDisplay || accountNumber || kcfg.merchantId;
+    const targetAccountRaw =
+      kcbRail === 'kcb_vooma' && parsedPhone
+        ? parsedPhone.msisdn
         : accountNumber || kcfg.merchantId;
     const targetLabel =
       kcbRail === 'paybill_522522'
@@ -6923,7 +5450,7 @@ async function startServer() {
         ? `KCB Vooma App · ${parsedPhone.formatted}`
         : kcbRail === 'pesalink'
         ? `KCB iBank PesaLink · Acct ${targetAccountDisplay}`
-        : `KCB iBank Account · ${targetAccountDisplay}`;
+        : `KCB Debit / iBank · ${targetAccountDisplay}`;
 
     const narration = String(
       body.narration ||
@@ -6941,7 +5468,6 @@ async function startServer() {
       body.reference || `KCB-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`
     );
     const preferredRoute = String(body.dispatchVia || 'auto').toLowerCase();
-    const pcfg = getPayHeroConfig(req);
     const darajaCfg = getDarajaConfig();
     const upstreamNotes: string[] = [];
 
@@ -6964,13 +5490,6 @@ async function startServer() {
         ok: false,
         configured: darajaCfg.stkConfigured,
         error: 'Safaricom Daraja STK Push requires valid Daraja STK credentials and a Kenyan phone number.',
-      });
-    }
-    if (preferredRoute === 'payhero_bank' && !pcfg.apiConfigured) {
-      return res.status(400).json({
-        ok: false,
-        configured: false,
-        error: 'PayHero API credentials (PAYHERO_AUTH_TOKEN / PAYHERO_API_USERNAME) are not configured.',
       });
     }
 
@@ -7047,8 +5566,26 @@ async function startServer() {
                 createdAt: Date.now(),
                 updatedAt: Date.now(),
               };
+              const initTs = record.createdAt;
+              appendTxLifecycleEvent(
+                record,
+                'INITIATED',
+                'KCB-to-Deriv Transfer Initiated',
+                `$${amountUsd.toFixed(2)} USD (KES ${amountKes.toLocaleString()}) -> ${resolvedLoginId || 'Deriv Terminal'} (${targetLabel})`,
+                'KCB_BUNI_API',
+                initTs
+              );
+              appendTxLifecycleEvent(
+                record,
+                'PROCESSING',
+                'Processing via KCB Buni Express',
+                `Prompt ${remoteRef} pushed to ${parsedPhone.formatted}; awaiting M-Pesa PIN & KCB callback.`,
+                'KCB_BUNI_API',
+                initTs + 1
+              );
               mpesaTransactions.set(record.id, record);
               originatorToPrimaryId.set(remoteRef, record.id);
+              broadcastMpesaTxUpdate(record);
               const payload = {
                 ok: true,
                 configured: true,
@@ -7062,6 +5599,7 @@ async function startServer() {
                 kcbPaybill: kcfg.kcbPaybill,
                 targetLabel,
                 callbackUrl: kcfg.urls.callbackUrl,
+                lifecycleEvents: record.lifecycleEvents,
                 message: record.resultDesc,
               };
               recordCashierDiagnostic({
@@ -7146,6 +5684,7 @@ async function startServer() {
               recipientMsisdn: parsedPhone.msisdn,
               kcbAction: 'DEPOSIT',
               kcbTransferRail: kcbRail,
+              kcbUpstreamProvider: 'DARAJA_STK',
               kcbAccountNumber: targetAccountDisplay,
               kcbAccountName: accountName || undefined,
               partyB: darajaCfg.shortcode,
@@ -7161,8 +5700,26 @@ async function startServer() {
               createdAt: Date.now(),
               updatedAt: Date.now(),
             };
+            const initTs = record.createdAt;
+            appendTxLifecycleEvent(
+              record,
+              'INITIATED',
+              'KCB-to-Deriv Transfer Initiated',
+              `$${amountUsd.toFixed(2)} USD (KES ${amountKes.toLocaleString()}) -> ${resolvedLoginId || 'Deriv Terminal'} (${targetLabel})`,
+              'DARAJA_STK',
+              initTs
+            );
+            appendTxLifecycleEvent(
+              record,
+              'PROCESSING',
+              'Processing via Safaricom STK Push',
+              `STK request ${checkoutId} sent to ${parsedPhone.formatted}; awaiting M-Pesa PIN confirmation.`,
+              'DARAJA_STK',
+              initTs + 1
+            );
             mpesaTransactions.set(record.id, record);
             originatorToPrimaryId.set(reference, record.id);
+            broadcastMpesaTxUpdate(record);
             const payload = {
               ok: true,
               configured: true,
@@ -7176,6 +5733,7 @@ async function startServer() {
               kcbPaybill: kcfg.kcbPaybill,
               targetLabel,
               callbackUrl,
+              lifecycleEvents: record.lifecycleEvents,
               message: record.resultDesc,
             };
             recordCashierDiagnostic({
@@ -7208,111 +5766,7 @@ async function startServer() {
         }
       }
 
-      // 1C. PayHero M-Pesa STK Push Deposit fallback using saved PAYHERO_AUTH_TOKEN & PAYHERO_CHANNEL_ID
-      if (
-        preferredRoute !== 'bridge' &&
-        pcfg.apiConfigured &&
-        pcfg.channelIdNum &&
-        parsedPhone &&
-        preferredRoute === 'auto'
-      ) {
-        try {
-          const upstream = await fetchTextWithTimeout(
-            `${pcfg.apiBaseUrl}/api/v2/payments`,
-            {
-              method: 'POST',
-              headers: {
-                Authorization: pcfg.authHeader,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                amount: amountKes,
-                phone_number: parsedPhone.msisdn,
-                channel_id: pcfg.channelIdNum,
-                provider: 'm-pesa',
-                external_reference: reference,
-                customer_name: accountName || 'KCB iBank Customer',
-                callback_url: kcfg.urls.callbackUrl,
-              }),
-            },
-            6000
-          );
-          let upstreamData: Record<string, any> = {};
-          try {
-            upstreamData = upstream.text.trim() ? (JSON.parse(upstream.text) as Record<string, any>) : {};
-          } catch {
-            upstreamData = {};
-          }
-          const remoteRef = String(
-            upstreamData.reference || upstreamData.CheckoutRequestID || upstreamData.merchant_reference || ''
-          );
-          if (upstream.ok && remoteRef) {
-            const record: MpesaTxRecord = {
-              id: reference,
-              originatorConversationId: remoteRef,
-              type: 'KCB_DEPOSIT',
-              standalone: isStandaloneKcb,
-              environment: kcfg.env,
-              phone: parsedPhone.msisdn,
-              recipientPhone: parsedPhone.phone,
-              recipientMsisdn: parsedPhone.msisdn,
-              kcbAction: 'DEPOSIT',
-              kcbTransferRail: kcbRail,
-              kcbAccountNumber: targetAccountDisplay,
-              kcbAccountName: accountName || undefined,
-              partyB: kcfg.kcbPaybill,
-              accountReference: targetAccountDisplay,
-              usdAmount: amountUsd,
-              kesAmount: amountKes,
-              loginId: resolvedLoginId,
-              status: 'PENDING',
-              callbackVerified: false,
-              resultDesc: `PayHero M-Pesa STK prompt sent (${remoteRef}) for KCB iBank Deposit (${targetLabel}). Enter M-Pesa PIN to confirm.`,
-              createdAt: Date.now(),
-              updatedAt: Date.now(),
-            };
-            mpesaTransactions.set(record.id, record);
-            originatorToPrimaryId.set(remoteRef, record.id);
-            const payload = {
-              ok: true,
-              configured: true,
-              action: 'DEPOSIT' as const,
-              mode: 'PAYHERO_BANK_01' as const,
-              kcbRail,
-              status: 'PENDING' as const,
-              callbackVerified: false,
-              reference: record.id,
-              remoteReference: remoteRef,
-              kcbPaybill: kcfg.kcbPaybill,
-              targetLabel,
-              callbackUrl: kcfg.urls.callbackUrl,
-              message: record.resultDesc,
-            };
-            recordCashierDiagnostic({
-              channel: 'KCB_BANK',
-              method: 'POST',
-              endpoint: resolvedEndpoint,
-              httpStatus: 202,
-              outcome: 'PENDING',
-              phoneOrTarget: targetLabel,
-              usdAmount: amountUsd,
-              kesAmount: amountKes,
-              reference: record.id,
-              summary: record.resultDesc || 'KCB Deposit dispatched via PayHero STK',
-              responsePayload: payload,
-            });
-            return res.status(202).json(payload);
-          }
-          const phStkErr = String(
-            upstreamData.message || upstreamData.error_message || upstreamData.error || `PayHero STK HTTP ${upstream.status}`
-          );
-          upstreamNotes.push(`PayHero STK: ${phStkErr}`);
-        } catch (err: any) {
-          upstreamNotes.push(`PayHero STK: ${err?.message || 'timed out'}`);
-        }
-      }
-
-      // 1D. KCB iBank / Paybill 522522 Deposit Webhook Bridge (stays PENDING until KCB IPN callback confirms)
+      // 1C. KCB iBank / Paybill 522522 Deposit Webhook Bridge (stays PENDING until KCB IPN callback confirms)
       const fallbackSuffix = upstreamNotes.length > 0 ? ` [Upstream note: ${upstreamNotes.join('; ')}]` : '';
       const collectionAcct = accountNumber || kcfg.ibankAccountNumber || kcfg.merchantId;
       const record: MpesaTxRecord = {
@@ -7338,7 +5792,26 @@ async function startServer() {
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
+      const initTs = record.createdAt;
+      appendTxLifecycleEvent(
+        record,
+        'INITIATED',
+        'KCB-to-Deriv Transfer Initiated',
+        `Reference ${reference} created for $${amountUsd.toFixed(2)} USD (KES ${amountKes.toLocaleString()}) -> ${resolvedLoginId || 'Deriv Terminal'}`,
+        'KCB_WEBHOOK_BRIDGE',
+        initTs
+      );
+      appendTxLifecycleEvent(
+        record,
+        'PROCESSING',
+        `Awaiting KCB / Paybill ${kcfg.kcbPaybill} IPN`,
+        `Complete payment on KCB iBank or Paybill ${kcfg.kcbPaybill} (Acct: ${collectionAcct}); webhook listener active.`,
+        'KCB_WEBHOOK_BRIDGE',
+        initTs + 1
+      );
+      record.waitingReasons = buildKcbWaitingReasons(kcfg, record, upstreamNotes);
       mpesaTransactions.set(record.id, record);
+      broadcastMpesaTxUpdate(record);
 
       const payload = {
         ok: true,
@@ -7356,6 +5829,8 @@ async function startServer() {
         targetLabel,
         callbackUrl: kcfg.urls.callbackUrl,
         upstreamNote: upstreamNotes.length > 0 ? upstreamNotes.join('; ') : undefined,
+        waitingReasons: record.waitingReasons,
+        lifecycleEvents: record.lifecycleEvents,
         message: record.resultDesc,
       };
       recordCashierDiagnostic({
@@ -7403,7 +5878,7 @@ async function startServer() {
       } else {
         try {
           const buniBody = {
-            debitAccountNumber: kcfg.debitAccountNumber,
+            debitAccountNumber: resolvedDebitSource,
             creditAccountNumber: kcbRail === 'kcb_vooma' ? parsedPhone!.msisdn : accountNumber,
             debitAmount: amountKes,
             amount: amountKes,
@@ -7485,6 +5960,7 @@ async function startServer() {
               recipientMsisdn: parsedPhone ? parsedPhone.msisdn : targetAccountDisplay,
               kcbAction: action,
               kcbTransferRail: kcbRail,
+              kcbUpstreamProvider: 'KCB_BUNI',
               kcbAccountNumber: targetAccountDisplay,
               kcbAccountName: accountName || undefined,
               partyB: kcbRail === 'paybill_522522' ? kcfg.kcbPaybill : targetAccountDisplay,
@@ -7498,6 +5974,23 @@ async function startServer() {
               createdAt: Date.now(),
               updatedAt: Date.now(),
             };
+            const initTs = record.createdAt;
+            appendTxLifecycleEvent(
+              record,
+              'INITIATED',
+              `KCB ${action} Initiated`,
+              `$${amountUsd.toFixed(2)} USD (KES ${amountKes.toLocaleString()}) -> ${targetLabel}`,
+              'KCB_BUNI_API',
+              initTs
+            );
+            appendTxLifecycleEvent(
+              record,
+              'PROCESSING',
+              'Processing on KCB Buni Funds Transfer',
+              `Dispatched reference ${remoteRef} to KCB Buni; awaiting bank settlement confirmation.`,
+              'KCB_BUNI_API',
+              initTs + 1
+            );
 
             const receipt =
               upstreamData.ftReference || upstreamData.mpesaReceipt || upstreamData.transactionId;
@@ -7512,8 +6005,10 @@ async function startServer() {
               });
             }
 
+            record.waitingReasons = buildKcbWaitingReasons(kcfg, record, upstreamNotes);
             mpesaTransactions.set(record.id, record);
             if (remoteRef !== record.id) originatorToPrimaryId.set(remoteRef, record.id);
+            broadcastMpesaTxUpdate(record);
 
             const payload = {
               ok: true,
@@ -7526,8 +6021,11 @@ async function startServer() {
               reference: record.id,
               remoteReference: remoteRef,
               mpesaReceipt: record.mpesaReceipt,
+              kcbAccountNumber: targetAccountDisplay,
               targetLabel,
               callbackUrl: kcfg.urls.callbackUrl,
+              waitingReasons: record.waitingReasons,
+              lifecycleEvents: record.lifecycleEvents,
               message: record.safaricomConfirmationText || record.resultDesc,
             };
             recordCashierDiagnostic({
@@ -7563,46 +6061,84 @@ async function startServer() {
     if (
       preferredRoute !== 'bridge' &&
       kcfg.darajaB2bConfigured &&
-      (preferredRoute === 'daraja_b2b' || (preferredRoute === 'auto' && kcbRail === 'paybill_522522'))
+      (preferredRoute === 'daraja_b2b' ||
+        (preferredRoute === 'auto' && (kcbRail === 'paybill_522522' || kcbRail === 'kcb_account')))
     ) {
       const b2bCfg = getWithdrawalDarajaConfig();
       if (b2bCfg.b2bConfigured && kcfg.publicBase) {
         try {
-          const { res: darajaRes, data: darajaData } = await darajaPostJson(
-            b2bCfg,
+          const targetKcbPaybill =
+            kcbRail === 'paybill_522522' || kcbRail === 'kcb_account' ? '522522' : kcfg.kcbPaybill;
+          const buildKcbB2bBody = (partyA: string) => ({
+            OriginatorConversationID: reference,
+            Initiator: b2bCfg.initiatorName,
+            SecurityCredential: b2bCfg.securityCredential,
+            CommandID: 'BusinessPayBill',
+            SenderIdentifierType: '4',
+            RecieverIdentifierType: '4',
+            Amount: amountKes,
+            PartyA: partyA,
+            PartyB: targetKcbPaybill,
+            AccountReference: targetAccountRaw,
+            Requester: parsedPhone ? parsedPhone.msisdn : undefined,
+            Remarks: narration.slice(0, 95),
+            QueueTimeOutURL: `${kcfg.publicBase}/api/mpesa/b2b-timeout`,
+            ResultURL: `${kcfg.publicBase}/api/mpesa/b2b-result`,
+          });
+
+          const primaryPartyA =
+            b2bCfg.b2bShortcode === b2bCfg.tillNumber && b2bCfg.storeNumber && b2bCfg.storeNumber !== b2bCfg.tillNumber
+              ? b2bCfg.storeNumber
+              : b2bCfg.b2bShortcode || b2bCfg.storeNumber || b2bCfg.shortcode;
+          const kcbB2bEndpoints = [
             `${b2bCfg.baseUrl}/mpesa/b2b/v1/paymentrequest`,
-            {
-              Initiator: b2bCfg.initiatorName,
-              SecurityCredential: b2bCfg.securityCredential,
-              CommandID: 'BusinessPayBill',
-              SenderIdentifierType: '4',
-              RecieverIdentifierType: '4',
-              Amount: amountKes,
-              PartyA: b2bCfg.b2bShortcode || b2bCfg.shortcode,
-              PartyB: kcfg.kcbPaybill,
-              AccountReference: targetAccountDisplay,
-              Requester: parsedPhone ? parsedPhone.msisdn : undefined,
-              Remarks: narration.slice(0, 95),
-              QueueTimeOutURL: `${kcfg.publicBase}/api/mpesa/b2b-timeout`,
-              ResultURL: `${kcfg.publicBase}/api/mpesa/b2b-result`,
-            }
+            `${b2bCfg.baseUrl}/mpesa/b2b/v2/paymentrequest`,
+          ];
+          let { res: darajaRes, data: darajaData } = await darajaPostJson(
+            b2bCfg,
+            kcbB2bEndpoints[0],
+            buildKcbB2bBody(primaryPartyA)
           );
+          if (!darajaRes.ok || String(darajaData.ResponseCode || '') !== '0') {
+            const kcbRetries: Array<{ ep: string; partyA: string }> = [];
+            if (
+              darajaRes.status === 404 ||
+              darajaRes.status === 401 ||
+              darajaRes.status === 403 ||
+              String(darajaData?.errorCode || '') === '401.002.01'
+            ) {
+              kcbRetries.push({ ep: kcbB2bEndpoints[1], partyA: primaryPartyA });
+            }
+            if (b2bCfg.storeNumber && b2bCfg.storeNumber !== primaryPartyA) {
+              kcbRetries.push({ ep: kcbB2bEndpoints[0], partyA: b2bCfg.storeNumber });
+            }
+            for (const attempt of kcbRetries) {
+              const retryB2b = await darajaPostJson(b2bCfg, attempt.ep, buildKcbB2bBody(attempt.partyA));
+              if (retryB2b.res.ok && String(retryB2b.data.ResponseCode || '') === '0') {
+                darajaRes = retryB2b.res;
+                darajaData = retryB2b.data;
+                break;
+              }
+            }
+          }
 
           if (darajaRes.ok && String(darajaData.ResponseCode || '') === '0') {
-            const originId = String(darajaData.OriginatorConversationID || darajaData.ConversationID || reference);
+            const convId = String(darajaData.ConversationID || darajaData.OriginatorConversationID || reference);
+            const origId = String(darajaData.OriginatorConversationID || reference);
             const record: MpesaTxRecord = {
-              id: originId,
-              originatorConversationId: darajaData.ConversationID ? String(darajaData.ConversationID) : undefined,
+              id: convId,
+              originatorConversationId: origId,
               type: txType,
               standalone: isStandaloneKcb,
               environment: b2bCfg.env,
-              phone: kcfg.kcbPaybill,
+              phone: targetKcbPaybill,
               recipientPhone: targetAccountDisplay,
               kcbAction: action,
               kcbTransferRail: 'paybill_522522',
+              kcbUpstreamProvider: 'DARAJA_B2B',
               kcbAccountNumber: targetAccountDisplay,
               kcbAccountName: accountName || undefined,
-              partyB: kcfg.kcbPaybill,
+              partyB: targetKcbPaybill,
               commandId: 'BusinessPayBill',
               accountReference: targetAccountDisplay,
               usdAmount: amountUsd,
@@ -7610,13 +6146,34 @@ async function startServer() {
               loginId: resolvedLoginId,
               status: 'PENDING',
               callbackVerified: false,
-              resultDesc: `Safaricom Daraja B2B Paybill ${kcfg.kcbPaybill} submitted (${action.toLowerCase()}) for KCB iBank Account ${targetAccountDisplay}. Awaiting M-Pesa B2B callback.`,
+              resultDesc: `Safaricom Daraja B2B Paybill ${targetKcbPaybill} submitted (${action.toLowerCase()}) for KCB iBank Account ${targetAccountDisplay}. Awaiting M-Pesa B2B callback.`,
               createdAt: Date.now(),
               updatedAt: Date.now(),
             };
+            const initTs = record.createdAt;
+            appendTxLifecycleEvent(
+              record,
+              'INITIATED',
+              `KCB Paybill ${targetKcbPaybill} Initiated`,
+              `$${amountUsd.toFixed(2)} USD (KES ${amountKes.toLocaleString()}) -> ${targetLabel}`,
+              'DARAJA_B2B',
+              initTs
+            );
+            appendTxLifecycleEvent(
+              record,
+              'PROCESSING',
+              'Processing via Safaricom Daraja B2B',
+              `Conversation ${convId} queued on Paybill ${targetKcbPaybill}; awaiting Safaricom B2B result callback.`,
+              'DARAJA_B2B',
+              initTs + 1
+            );
+            record.waitingReasons = buildKcbWaitingReasons(kcfg, record, upstreamNotes);
             mpesaTransactions.set(record.id, record);
-            if (record.originatorConversationId) originatorToPrimaryId.set(record.originatorConversationId, record.id);
-            originatorToPrimaryId.set(reference, record.id);
+            originatorToPrimaryId.set(origId, record.id);
+            if (reference !== origId) originatorToPrimaryId.set(reference, record.id);
+            broadcastMpesaTxUpdate(record);
+
+            scheduleSafaricomStatusProbes(record.id, b2bCfg, kcfg.publicBase);
 
             const payload = {
               ok: true,
@@ -7627,9 +6184,12 @@ async function startServer() {
               status: 'PENDING' as const,
               callbackVerified: false,
               reference: record.id,
-              remoteReference: originId,
+              remoteReference: origId,
+              kcbAccountNumber: targetAccountDisplay,
               targetLabel,
               callbackUrl: `${kcfg.publicBase}/api/mpesa/b2b-result`,
+              waitingReasons: record.waitingReasons,
+              lifecycleEvents: record.lifecycleEvents,
               message: record.resultDesc,
             };
             recordCashierDiagnostic({
@@ -7696,164 +6256,37 @@ async function startServer() {
       }
     }
 
-    // 3. Live PayHero Bank Transfer (Bank Code 01 = KCB Bank Kenya) or Mobile Vooma fallback if configured
-    if (
-      preferredRoute !== 'bridge' &&
-      pcfg.apiConfigured &&
-      (preferredRoute === 'payhero_bank' || preferredRoute === 'auto')
-    ) {
-      try {
-        const payheroPayload =
-          kcbRail === 'kcb_vooma' && parsedPhone
-            ? {
-                external_reference: reference,
-                amount: amountKes,
-                payment_type: 'mobile',
-                channel: 'mobile',
-                provider: 'm-pesa',
-                network_code: '63902',
-                phone_number: parsedPhone.msisdn,
-                callback_url: kcfg.urls.callbackUrl,
-              }
-            : kcbRail === 'paybill_522522'
-            ? {
-                external_reference: reference,
-                amount: amountKes,
-                payment_type: 'paybill',
-                channel: 'paybill',
-                network_code: '63902',
-                account_number: kcfg.kcbPaybill,
-                account_reference: targetAccountDisplay,
-                account_name: accountName || 'KCB iBank Customer',
-                callback_url: kcfg.urls.callbackUrl,
-              }
-            : {
-                external_reference: reference,
-                amount: amountKes,
-                payment_type: 'bank',
-                channel: 'bank',
-                bank_code: '01',
-                account_number: targetAccountDisplay,
-                account_name: accountName || 'KCB iBank Customer',
-                callback_url: kcfg.urls.callbackUrl,
-              };
-        const upstream = await fetchTextWithTimeout(
-          `${pcfg.apiBaseUrl}/api/v2/withdraw`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: pcfg.authHeader,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(payheroPayload),
-          },
-          5000
-        );
-        let upstreamData: Record<string, any> = {};
-        try {
-          upstreamData = upstream.text.trim() ? (JSON.parse(upstream.text) as Record<string, any>) : {};
-        } catch {
-          upstreamData = { message: extractSafeDarajaTextError(upstream.status, upstream.text, upstream.statusText) };
-        }
-        if (upstream.ok) {
-          const remoteRef = String(upstreamData.reference || upstreamData.external_reference || reference);
-          const record: MpesaTxRecord = {
-            id: reference,
-            originatorConversationId: remoteRef !== reference ? remoteRef : undefined,
-            type: txType,
-            standalone: isStandaloneKcb,
-            environment: 'production',
-            phone: targetAccountDisplay,
-            recipientPhone: parsedPhone ? parsedPhone.phone : targetAccountDisplay,
-            kcbAction: action,
-            kcbTransferRail: kcbRail,
-            kcbAccountNumber: targetAccountDisplay,
-            kcbAccountName: accountName || undefined,
-            partyB: kcbRail === 'paybill_522522' ? kcfg.kcbPaybill : '01',
-            accountReference: targetAccountDisplay,
-            usdAmount: amountUsd,
-            kesAmount: amountKes,
-            loginId: resolvedLoginId,
-            status: 'PENDING',
-            callbackVerified: false,
-            resultDesc: `PayHero Bank 01 (KCB) ${action.toLowerCase()} submitted (${remoteRef}) for ${targetLabel}. Awaiting KCB settlement callback.`,
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          };
-          mpesaTransactions.set(record.id, record);
-          if (remoteRef !== record.id) originatorToPrimaryId.set(remoteRef, record.id);
-          const payload = {
-            ok: true,
-            configured: true,
-            action,
-            mode: 'PAYHERO_BANK_01' as const,
-            kcbRail,
-            status: 'PENDING' as const,
-            callbackVerified: false,
-            reference: record.id,
-            remoteReference: remoteRef,
-            targetLabel,
-            callbackUrl: kcfg.urls.callbackUrl,
-            message: record.resultDesc,
-          };
-          recordCashierDiagnostic({
-            channel: 'KCB_BANK',
-            method: 'POST',
-            endpoint: resolvedEndpoint,
-            httpStatus: 202,
-            outcome: 'PENDING',
-            phoneOrTarget: targetLabel,
-            usdAmount: amountUsd,
-            kesAmount: amountKes,
-            reference: record.id,
-            summary: record.resultDesc || 'KCB Bank 01 payout queued',
-            responsePayload: payload,
-          });
-          return res.status(202).json(payload);
-        }
-
-        const phErr = String(
-          upstreamData.message || upstreamData.error_message || upstreamData.error || `PayHero Bank 01 HTTP ${upstream.status}`
-        );
-        recordCashierDiagnostic({
-          channel: 'KCB_BANK',
-          method: 'POST',
-          endpoint: resolvedEndpoint,
-          httpStatus: upstream.status,
-          outcome: preferredRoute === 'payhero_bank' ? 'REJECTED' : 'WARNING',
-          phoneOrTarget: targetLabel,
-          usdAmount: amountUsd,
-          kesAmount: amountKes,
-          reference,
-          summary: `PayHero Bank 01 declined: ${phErr}`,
-          responsePayload: upstreamData,
-        });
-        if (preferredRoute === 'payhero_bank') {
-          return res.status(502).json({ ok: false, configured: true, error: phErr });
-        }
-        upstreamNotes.push(`PayHero Bank 01: ${phErr}`);
-      } catch (err: any) {
-        const phErr = err?.message || 'PayHero Bank 01 API request timed out.';
-        recordCashierDiagnostic({
-          channel: 'KCB_BANK',
-          method: 'POST',
-          endpoint: resolvedEndpoint,
-          httpStatus: 504,
-          outcome: preferredRoute === 'payhero_bank' ? 'REJECTED' : 'WARNING',
-          phoneOrTarget: targetLabel,
-          usdAmount: amountUsd,
-          kesAmount: amountKes,
-          reference,
-          summary: phErr,
-        });
-        if (preferredRoute === 'payhero_bank') {
-          return res.status(502).json({ ok: false, configured: true, error: phErr });
-        }
-        upstreamNotes.push(`PayHero Bank 01: ${phErr}`);
-      }
+    // 3. Do NOT silently succeed into Webhook Bridge on outbound KCB payouts when live rails were attempted and failed
+    if (preferredRoute !== 'bridge' && upstreamNotes.length > 0) {
+      const combinedErr = `No live funds were sent to ${targetLabel}. ${upstreamNotes.join(' | ')}`;
+      const errPayload = {
+        ok: false,
+        configured: kcfg.buniConfigured || kcfg.darajaB2bConfigured,
+        action,
+        kcbRail,
+        status: 'REJECTED' as const,
+        reference,
+        targetLabel,
+        upstreamNotes,
+        error: combinedErr,
+      };
+      recordCashierDiagnostic({
+        channel: 'KCB_BANK',
+        method: 'POST',
+        endpoint: resolvedEndpoint,
+        httpStatus: 502,
+        outcome: 'REJECTED',
+        phoneOrTarget: targetLabel,
+        usdAmount: amountUsd,
+        kesAmount: amountKes,
+        reference,
+        summary: combinedErr,
+        responsePayload: errPayload,
+      });
+      return res.status(502).json(errPayload);
     }
 
-    // 4. Built-In KCB iBank Webhook Bridge (strictly stays PENDING until KCB Buni IPN callback or verified status confirms)
+    // Built-In KCB iBank Webhook Bridge (only for explicit bridge mode or inbound deposits awaiting KCB IPN)
     const fallbackSuffix = upstreamNotes.length > 0 ? ` [Upstream note: ${upstreamNotes.join('; ')}]` : '';
     const record: MpesaTxRecord = {
       id: reference,
@@ -7878,7 +6311,26 @@ async function startServer() {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
+    const initTs = record.createdAt;
+    appendTxLifecycleEvent(
+      record,
+      'INITIATED',
+      `KCB Bridge ${action} Initiated`,
+      `Reference ${reference} created ($${amountUsd.toFixed(2)} USD / KES ${amountKes.toLocaleString()})`,
+      'KCB_WEBHOOK_BRIDGE',
+      initTs
+    );
+    appendTxLifecycleEvent(
+      record,
+      'PROCESSING',
+      'Awaiting KCB IPN Confirmation',
+      `Listening on ${kcfg.urls.callbackUrl} for verified KCB settlement receipt.`,
+      'KCB_WEBHOOK_BRIDGE',
+      initTs + 1
+    );
+    record.waitingReasons = buildKcbWaitingReasons(kcfg, record, upstreamNotes);
     mpesaTransactions.set(record.id, record);
+    broadcastMpesaTxUpdate(record);
 
     const payload = {
       ok: true,
@@ -7895,6 +6347,8 @@ async function startServer() {
       targetLabel,
       callbackUrl: kcfg.urls.callbackUrl,
       upstreamNote: upstreamNotes.length > 0 ? upstreamNotes.join('; ') : undefined,
+      waitingReasons: record.waitingReasons,
+      lifecycleEvents: record.lifecycleEvents,
       message: record.resultDesc,
     };
     recordCashierDiagnostic({
@@ -7921,26 +6375,112 @@ async function startServer() {
   app.post('/api/kcb/withdraw', (req, res) => handleKcbAction(req, res, 'WITHDRAWAL'));
   app.post('/api/kcb/transfer', (req, res) => handleKcbAction(req, res));
 
-  app.get('/api/kcb/transaction-status/:reference', (req, res) => {
+  const probeKcbTransactionUpstream = async (tx: MpesaTxRecord, req: Request) => {
+    if (tx.status !== 'PENDING') return;
+
+    const isDarajaStkKcb =
+      (tx.kcbUpstreamProvider === 'DARAJA_STK' || tx.type === 'KCB_DEPOSIT') && tx.id.startsWith('ws_CO_');
+    if (isDarajaStkKcb) {
+      const cfg = getDarajaConfig();
+      if (cfg.stkConfigured) {
+        try {
+          const timestamp = getDarajaTimestamp();
+          const password = Buffer.from(`${cfg.shortcode}${cfg.passkey}${timestamp}`).toString('base64');
+          const { res: qRes, data: qData } = await darajaPostJson(
+            cfg,
+            `${cfg.baseUrl}/mpesa/stkpushquery/v1/query`,
+            {
+              BusinessShortCode: cfg.shortcode,
+              Password: password,
+              Timestamp: timestamp,
+              CheckoutRequestID: tx.id,
+            }
+          );
+          const strictRes = extractStrictDarajaResultCode(qData);
+          if (qRes.ok && strictRes.hasCode) {
+            applyKcbVerificationPayload(tx, {
+              statusRaw: strictRes.isSuccess ? 'SUCCESS' : 'FAILED',
+              resultCode: qData.ResultCode,
+              receipt: strictRes.isSuccess ? tx.id : undefined,
+              message: qData.ResultDesc ? String(qData.ResultDesc) : undefined,
+              amount: tx.kesAmount,
+              source: 'KCB_CALLBACK',
+            });
+          } else if (qData?.errorCode === '500.001.1001') {
+            const procMsg = String(qData.errorMessage || 'Safaricom STK transaction is currently processing.');
+            tx.resultDesc = procMsg;
+            if (appendTxLifecycleEvent(tx, 'PROCESSING', 'Safaricom STK Processing', procMsg, 'SAFARICOM_STK_QUERY')) {
+              mpesaTransactions.set(tx.id, tx);
+              broadcastMpesaTxUpdate(tx);
+            }
+          }
+        } catch {
+          // keep pending
+        }
+      }
+      return;
+    }
+
+    const isDarajaB2bKcb =
+      tx.kcbUpstreamProvider === 'DARAJA_B2B' ||
+      (tx.kcbTransferRail === 'paybill_522522' && Boolean(tx.originatorConversationId));
+    if (isDarajaB2bKcb && (tx.originatorConversationId || tx.mpesaReceipt)) {
+      const wcfg = getWithdrawalDarajaConfig();
+      const publicBase = resolvePublicBaseUrl(req, wcfg.appUrl, wcfg.callbackBaseUrl);
+      if (wcfg.b2cConfigured && publicBase) {
+        await probeDarajaTransactionStatus(tx, wcfg, publicBase);
+      }
+    }
+    if (tx.status === 'PENDING' && (!Array.isArray(tx.lifecycleEvents) || tx.lifecycleEvents.length === 0)) {
+      appendTxLifecycleEvent(
+        tx,
+        'INITIATED',
+        tx.type === 'KCB_DEPOSIT' ? 'KCB-to-Deriv Transfer Initiated' : 'KCB Transfer Initiated',
+        tx.resultDesc,
+        tx.kcbUpstreamProvider || 'KCB_GATEWAY',
+        tx.createdAt
+      );
+      appendTxLifecycleEvent(
+        tx,
+        'PROCESSING',
+        'Awaiting Gateway Settlement',
+        tx.resultDesc || 'Checking KCB / Daraja settlement status.',
+        tx.kcbUpstreamProvider || 'KCB_GATEWAY'
+      );
+      mpesaTransactions.set(tx.id, tx);
+      broadcastMpesaTxUpdate(tx);
+    }
+    if (tx.status === 'PENDING') {
+      tx.waitingReasons = buildKcbWaitingReasons(getKcbConfig(req), tx);
+      mpesaTransactions.set(tx.id, tx);
+      broadcastMpesaTxUpdate(tx);
+    }
+  };
+
+  app.get('/api/kcb/transaction-status/:reference', async (req, res) => {
     const ref = String(req.params.reference || '').trim();
     const mappedId = originatorToPrimaryId.get(ref);
     const tx = mpesaTransactions.get(ref) || (mappedId ? mpesaTransactions.get(mappedId) : undefined);
     if (!tx || !isKcbTxType(tx.type)) {
       return res.status(404).json({ ok: false, error: `KCB iBank transaction ${ref} not found.` });
     }
+    await probeKcbTransactionUpstream(tx, req);
+    const kcfg = getKcbConfig(req);
+    const waitingReasons = tx.status === 'PENDING' ? buildKcbWaitingReasons(kcfg, tx) : [];
     return res.json({
       ok: true,
-      transaction: tx,
+      transaction: { ...tx, waitingReasons },
       reference: tx.id,
       action: tx.kcbAction || (tx.type === 'KCB_DEPOSIT' ? 'DEPOSIT' : tx.type === 'KCB_WITHDRAWAL' ? 'WITHDRAWAL' : 'TRANSFER'),
       status: tx.status,
       callbackVerified: Boolean(tx.callbackVerified),
       mpesaReceipt: tx.mpesaReceipt,
+      waitingReasons,
       message: tx.safaricomConfirmationText || tx.resultDesc,
     });
   });
 
-  app.post('/api/kcb/confirm', (req, res) => {
+  app.post('/api/kcb/confirm', async (req, res) => {
     const ref = String(req.body?.reference || req.body?.id || '').trim();
     if (!ref) {
       return res.status(400).json({ ok: false, error: 'KCB iBank transaction reference is required.' });
@@ -7950,6 +6490,7 @@ async function startServer() {
     if (!tx || !isKcbTxType(tx.type)) {
       return res.status(404).json({ ok: false, error: `KCB iBank transaction ${ref} not found.` });
     }
+    await probeKcbTransactionUpstream(tx, req);
     if (tx.status === 'COMPLETED' && tx.callbackVerified === true) {
       return res.json({ ok: true, transaction: tx });
     }
@@ -7961,12 +6502,18 @@ async function startServer() {
         transaction: tx,
       });
     }
+    const kcfg = getKcbConfig(req);
+    const waitingReasons = buildKcbWaitingReasons(kcfg, tx);
+    const primaryReason = waitingReasons[0] || '';
     return res.status(409).json({
       ok: false,
       awaitingKcbCallback: true,
       status: 'PENDING',
-      error: `KCB iBank transaction ${ref} is PENDING until KCB Buni IPN callback (/api/kcb/callback) or bank/M-Pesa receipt settles.`,
-      transaction: tx,
+      waitingReasons,
+      error: primaryReason
+        ? `Still waiting (${ref}): ${primaryReason}`
+        : `KCB iBank transaction ${ref} is PENDING until KCB Buni IPN callback (/api/kcb/callback) or bank/M-Pesa receipt settles.`,
+      transaction: { ...tx, waitingReasons },
     });
   });
 
@@ -8339,16 +6886,118 @@ async function startServer() {
   app.get('/api/kcb/callback', handleKcbIpnGet);
   app.post('/api/kcb/callback', handleKcbIpnPost);
 
+  app.post('/api/kcb/ipn/test-verify', async (req, res) => {
+    const kcfg = getKcbConfig(req);
+    const pingRef = `KCB-IPN-VERIFY-${Date.now().toString(36).toUpperCase()}`;
+    const bodyObj = {
+      externalReference: pingRef,
+      status: 'PING_ACK',
+      channelCode: '202',
+      narration: 'KCB IPN signed loopback verification check (no balance changed)',
+    };
+    const rawBody = JSON.stringify(bodyObj);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (kcfg.webhookSecret) {
+      const hmacHex = crypto.createHmac('sha256', kcfg.webhookSecret).update(rawBody).digest('hex');
+      headers['X-Kcb-Signature'] = `sha256=${hmacHex}`;
+    }
+
+    let localSignedIpnOk = false;
+    let localHttpStatus = 0;
+    let localResponse: Record<string, unknown> = {};
+    try {
+      const localRes = await fetchTextWithTimeout(
+        `http://127.0.0.1:${PORT}/api/kcb/ipn`,
+        {
+          method: 'POST',
+          headers,
+          body: rawBody,
+        },
+        4000
+      );
+      localHttpStatus = localRes.status;
+      try {
+        localResponse = JSON.parse(localRes.text) as Record<string, unknown>;
+      } catch {
+        localResponse = { raw: localRes.text.slice(0, 200) };
+      }
+      localSignedIpnOk = localRes.ok && String(localResponse.statusCode || '') === '0';
+    } catch (err: any) {
+      localResponse = { error: err?.message || 'Local IPN loopback failed' };
+    }
+
+    let publicReachable = false;
+    let publicStatus = 0;
+    const authGated = isPreviewAuthGatedUrl(kcfg.publicBase);
+    if (kcfg.publicBase && /^https?:\/\//i.test(kcfg.publicBase)) {
+      try {
+        const pubRes = await fetchTextWithTimeout(
+          kcfg.urls.ipnUrl,
+          { method: 'GET', redirect: 'manual', headers: { Accept: 'application/json' } },
+          4000
+        );
+        publicStatus = pubRes.status;
+        if (pubRes.ok) {
+          const parsed = JSON.parse(pubRes.text) as { ok?: boolean };
+          publicReachable = parsed?.ok === true;
+        }
+      } catch {
+        publicReachable = false;
+      }
+    }
+
+    const summary = !localSignedIpnOk
+      ? `Local KCB IPN verification failed (HTTP ${localHttpStatus || 502}).`
+      : publicReachable
+      ? `KCB IPN verified end-to-end: HMAC signature accepted (HTTP ${localHttpStatus}) and ${kcfg.urls.ipnUrl} is publicly reachable.`
+      : `Local KCB IPN handler & ${kcfg.webhookSecret ? 'HMAC-SHA256 signature verification ' : ''}passed (HTTP ${localHttpStatus}, statusCode "0"), but public URL ${kcfg.urls.ipnUrl} is blocked (${authGated ? 'auth-gated preview URL' : `HTTP ${publicStatus || 'unreachable'}`}).`;
+
+    recordCashierDiagnostic({
+      channel: 'KCB_BANK',
+      method: 'POST',
+      endpoint: '/api/kcb/ipn/test-verify',
+      httpStatus: localSignedIpnOk ? 200 : localHttpStatus || 502,
+      outcome: localSignedIpnOk ? (publicReachable ? 'OK' : 'WARNING') : 'REJECTED',
+      reference: pingRef,
+      summary,
+      responsePayload: {
+        localSignedIpnOk,
+        localHttpStatus,
+        webhookSecretConfigured: Boolean(kcfg.webhookSecret),
+        hmacSignatureVerified: localSignedIpnOk && Boolean(kcfg.webhookSecret),
+        publicReachable,
+        publicStatus,
+        callbackAuthGated: authGated,
+        ack: {
+          transactionID: localResponse.transactionID,
+          statusCode: localResponse.statusCode,
+          statusMessage: localResponse.statusMessage,
+        },
+      },
+    });
+
+    return res.status(localSignedIpnOk ? 200 : 502).json({
+      ok: localSignedIpnOk,
+      localSignedIpnOk,
+      localHttpStatus,
+      webhookSecretConfigured: Boolean(kcfg.webhookSecret),
+      hmacSignatureVerified: localSignedIpnOk && Boolean(kcfg.webhookSecret),
+      publicReachable,
+      publicStatus,
+      callbackAuthGated: authGated,
+      ipnUrl: kcfg.urls.ipnUrl,
+      callbackUrl: kcfg.urls.callbackUrl,
+      summary,
+    });
+  });
+
   // Real-Time Cashier Diagnostic Logs & Gateway Readiness
   app.get('/api/cashier/diagnostics', (req, res) => {
     const cfg = getDarajaConfig();
-    const dcashApiUrl = cleanEnvVar(process.env.DCASH_API_URL).replace(/\/+$/, '');
-    const dcashApiKey = cleanEnvVar(process.env.DCASH_API_KEY);
     const publicBase = resolvePublicBaseUrl(req, cfg.appUrl, cfg.callbackBaseUrl);
-    const dcashUrls = resolveDcashUrls(req, dcashApiUrl, publicBase);
-    const dcashExternalConfigured = Boolean(dcashUrls.hasValidExternalUrl && dcashApiKey);
-    const vcfg = getValtexConfig(req);
-    const pcfg = getPayHeroConfig(req);
     const kcfg = getKcbConfig(req);
 
     return res.json({
@@ -8361,40 +7010,12 @@ async function startServer() {
         b2bConfigured: cfg.b2bConfigured,
         b2bCommandId: cfg.b2bCommandId,
         darajaWarnings: cfg.warnings,
-        dcashApiConfigured: dcashExternalConfigured,
-        dcashBuiltinReady: true,
-        dcashBridgeMode: dcashExternalConfigured ? 'EXTERNAL_API' : 'BUILTIN_BRIDGE',
-        valtexExternalConfigured: vcfg.externalConfigured,
-        valtexMode: vcfg.externalConfigured ? 'EXTERNAL_VALTEX_API' : 'VALTEX_WEBHOOK_BRIDGE',
-        valtexUrls: vcfg.urls,
-        payheroApiConfigured: pcfg.apiConfigured,
-        payheroChannelConfigured: pcfg.channelIdConfigured,
-        payheroMode: pcfg.apiConfigured ? 'PAYHERO_API_V2' : 'PAYHERO_WEBHOOK_BRIDGE',
-        payheroUrls: pcfg.urls,
         kcbBuniConfigured: kcfg.buniConfigured,
         kcbDarajaB2bReady: kcfg.darajaB2bConfigured,
         kcbDarajaStkReady: kcfg.darajaStkConfigured,
-        kcbPayheroBank01Ready: kcfg.payheroBank01Ready,
         kcbIbankConnected: kcfg.ibankConnected,
         kcbMode: kcfg.activeMode,
         kcbUrls: kcfg.urls,
-        dcashUrlValid: dcashUrls.hasValidExternalUrl,
-        dcashUrlPresent: Boolean(dcashApiUrl),
-        dcashUrls: {
-          checkoutUrl: dcashUrls.checkoutUrl,
-          apiBaseUrl: dcashUrls.apiBaseUrl,
-          transferUrl: dcashUrls.transferUrl,
-          builtInTransferUrl: dcashUrls.builtInTransferUrl,
-          callbackUrl: dcashUrls.callbackUrl,
-          externalApiUrl: dcashUrls.externalApiUrl,
-          paymentAgentUrl: dcashUrls.paymentAgentUrl,
-        },
-        dcashWarnings:
-          dcashApiUrl && !dcashUrls.hasValidExternalUrl
-            ? [
-                `DCASH_API_URL in Secrets is not a valid https:// URL — built-in D Cash URL (${dcashUrls.builtInTransferUrl}) is active.`,
-              ]
-            : [],
         verifiedP2pReceiversCount: verifiedP2pReceivers.size,
         callbackConfig: {
           publicBaseUrl: publicBase || '',
@@ -8408,7 +7029,7 @@ async function startServer() {
           warning: !publicBase
             ? 'No public HTTPS callback base URL could be resolved.'
             : isPreviewAuthGatedUrl(publicBase)
-            ? 'Active base URL is an auth-gated preview or localhost URL. Configure a public HTTPS URL in MPESA_CALLBACK_BASE_URL for external Safaricom/KCB/PayHero/Valtex webhooks.'
+            ? 'Active base URL is an auth-gated preview or localhost URL. Configure a public HTTPS URL in MPESA_CALLBACK_BASE_URL for external Safaricom/KCB webhooks.'
             : !/^https:\/\//i.test(publicBase)
             ? 'Callback base URL must use https:// for production Safaricom Daraja and KCB Buni webhooks.'
             : null,
@@ -8422,15 +7043,6 @@ async function startServer() {
           b2bTimeoutUrl: publicBase ? `${publicBase}/api/mpesa/b2b-timeout` : '/api/mpesa/b2b-timeout',
           c2bValidationUrl: publicBase ? `${publicBase}/api/mpesa/c2b-validation` : '/api/mpesa/c2b-validation',
           c2bConfirmationUrl: publicBase ? `${publicBase}/api/mpesa/c2b-confirmation` : '/api/mpesa/c2b-confirmation',
-          dcashTransferUrl: dcashUrls.transferUrl,
-          dcashCallbackUrl: dcashUrls.callbackUrl,
-          dcashCheckoutUrl: dcashUrls.checkoutUrl,
-          valtexCallbackUrl: vcfg.urls.callbackUrl,
-          valtexTransferUrl: vcfg.urls.transferUrl,
-          payheroCallbackUrl: pcfg.urls.callbackUrl,
-          payheroDepositUrl: pcfg.urls.depositUrl,
-          payheroWithdrawUrl: pcfg.urls.withdrawUrl,
-          payheroTransferUrl: pcfg.urls.transferUrl,
           kcbIpnUrl: kcfg.urls.ipnUrl,
           kcbCallbackUrl: kcfg.urls.callbackUrl,
           kcbDepositUrl: kcfg.urls.depositUrl,
@@ -8447,10 +7059,6 @@ async function startServer() {
     const cfg = getDarajaConfig();
     const publicBase = resolvePublicBaseUrl(req, cfg.appUrl, cfg.callbackBaseUrl);
     const kcfg = getKcbConfig(req);
-    const pcfg = getPayHeroConfig(req);
-    const vcfg = getValtexConfig(req);
-    const dcashApiUrl = cleanEnvVar(process.env.DCASH_API_URL).replace(/\/+$/, '');
-    const dcashUrls = resolveDcashUrls(req, dcashApiUrl, publicBase);
     const isHttps = /^https:\/\//i.test(publicBase);
     const callbackAuthGated = isPreviewAuthGatedUrl(publicBase);
     const isDarajaCompatible = Boolean(publicBase && isHttps && !callbackAuthGated);
@@ -8481,9 +7089,6 @@ async function startServer() {
         b2bTimeoutUrl: publicBase ? `${publicBase}/api/mpesa/b2b-timeout` : '/api/mpesa/b2b-timeout',
         c2bValidationUrl: publicBase ? `${publicBase}/api/mpesa/c2b-validation` : '/api/mpesa/c2b-validation',
         c2bConfirmationUrl: publicBase ? `${publicBase}/api/mpesa/c2b-confirmation` : '/api/mpesa/c2b-confirmation',
-        dcashCallbackUrl: dcashUrls.callbackUrl,
-        valtexCallbackUrl: vcfg.urls.callbackUrl,
-        payheroCallbackUrl: pcfg.urls.callbackUrl,
         kcbIpnUrl: kcfg.urls.ipnUrl,
         kcbCallbackUrl: kcfg.urls.callbackUrl,
       },
@@ -8494,7 +7099,7 @@ async function startServer() {
     return res.json(buildCallbackConfigResponse(req));
   });
 
-  app.post('/api/cashier/callback-config', (req, res) => {
+  app.post('/api/cashier/callback-config', async (req, res) => {
     const body = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as Record<string, unknown>;
     const reset = body.reset === true;
     const rawInput = String(body.callbackBaseUrl ?? body.baseUrl ?? body.url ?? '').trim();
@@ -8518,7 +7123,25 @@ async function startServer() {
     if (!normalized) {
       return res.status(400).json({
         ok: false,
-        error: 'Enter a valid public https:// callback base URL (e.g. https://pay.yourdomain.com or https://tunnel.trycloudflare.com).',
+        error: describeInvalidCallbackUrlReason(rawInput),
+      });
+    }
+
+    try {
+      const parsed = new URL(normalized);
+      const hostname = parsed.hostname.toLowerCase();
+      if (hostname !== 'localhost' && hostname !== '127.0.0.1') {
+        await Promise.race([
+          dns.promises.lookup(hostname),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('DNS lookup timed out')), 2500)
+          ),
+        ]);
+      }
+    } catch {
+      return res.status(400).json({
+        ok: false,
+        error: `Hostname in "${normalized}" does not resolve in public DNS — Safaricom Daraja and KCB Buni cannot reach it. Use a real public HTTPS domain (e.g. https://api.nderiskool.com) or an active HTTPS tunnel (Cloudflare / ngrok) forwarding to this server.`,
       });
     }
 
@@ -8556,6 +7179,9 @@ async function startServer() {
       body.transactionType === 'CustomerPayBillOnline' ? 'CustomerPayBillOnline' : 'CustomerBuyGoodsOnline';
     const nextStore = cleanEnvVar(String(body.storeNumber ?? body.shortcode ?? ''));
     const nextTill = cleanEnvVar(String(body.tillNumber ?? ''));
+    const nextB2bShortcode = cleanEnvVar(String(body.b2bShortcode ?? ''));
+    const nextB2bCommandId = cleanEnvVar(String(body.b2bCommandId ?? ''));
+    const nextB2cCommandId = cleanEnvVar(String(body.b2cCommandId ?? ''));
 
     if (nextStore && !/^\d{5,8}$/.test(nextStore)) {
       return res.status(400).json({ ok: false, error: 'Store / Shortcode must be 5–8 digits (e.g. 1470353).' });
@@ -8563,16 +7189,35 @@ async function startServer() {
     if (nextTill && !/^\d{5,8}$/.test(nextTill)) {
       return res.status(400).json({ ok: false, error: 'Buy Goods Till Number must be 5–8 digits (e.g. 1953263).' });
     }
+    if (nextB2bShortcode && !/^\d{5,8}$/.test(nextB2bShortcode)) {
+      return res.status(400).json({ ok: false, error: 'B2B Shortcode must be 5–8 digits (e.g. 1470353).' });
+    }
+    if (nextB2bCommandId && !VALID_B2B_COMMANDS.has(nextB2bCommandId)) {
+      return res.status(400).json({ ok: false, error: 'Invalid Daraja B2B CommandID.' });
+    }
+    if (nextB2cCommandId && !VALID_B2C_COMMANDS.has(nextB2cCommandId)) {
+      return res.status(400).json({ ok: false, error: 'Invalid Daraja B2C CommandID.' });
+    }
 
-    const updates: Record<string, string | null> = {
-      MPESA_TRANSACTION_TYPE: nextTxType,
-    };
+    const updates: Record<string, string | null> = {};
+    if (body.transactionType) {
+      updates.MPESA_TRANSACTION_TYPE = nextTxType;
+    }
     if (nextStore) {
       updates.MPESA_SHORTCODE = nextStore;
       updates.MPESA_STORE_NUMBER = nextStore;
     }
     if (nextTill) {
       updates.MPESA_TILL_NUMBER = nextTill;
+    }
+    if (nextB2bShortcode) {
+      updates.MPESA_B2B_SHORTCODE = nextB2bShortcode;
+    }
+    if (nextB2bCommandId) {
+      updates.MPESA_B2B_COMMAND_ID = nextB2bCommandId;
+    }
+    if (nextB2cCommandId) {
+      updates.MPESA_B2C_COMMAND_ID = nextB2cCommandId;
     }
     saveRuntimeNonSecretOverrides(updates);
     const cfg = getDarajaConfig();
@@ -8651,13 +7296,29 @@ async function startServer() {
         parsedOk = false;
       }
 
+      const notDeployed =
+        result.status === 404 ||
+        /this app isn['&#39;]?t live yet/i.test(result.text);
+
+      const staticSpaOnly =
+        !parsedOk &&
+        !notDeployed &&
+        result.status === 200 &&
+        (result.contentType.toLowerCase().includes('text/html') || /^\s*<!doctype html/i.test(result.text));
+
       const authGated =
-        [301, 302, 303, 307, 308, 401, 403].includes(result.status) ||
-        isPreviewAuthGatedUrl(targetBase) ||
-        result.contentType.toLowerCase().includes('text/html');
+        !notDeployed &&
+        !staticSpaOnly &&
+        ([301, 302, 303, 307, 308, 401, 403].includes(result.status) ||
+          isPreviewAuthGatedUrl(targetBase) ||
+          (result.status !== 200 && result.contentType.toLowerCase().includes('text/html')));
 
       const summary = parsedOk
         ? `Public callback endpoint ${probeUrl} is reachable without authentication (HTTP 200 JSON).`
+        : staticSpaOnly
+        ? `Public probe to ${probeUrl} returned HTTP 200 HTML (static SPA fallback) instead of backend JSON — Express server.ts is not running at ${targetBase}, so POST callbacks from Safaricom/KCB will fail (HTTP 405/404).`
+        : notDeployed
+        ? `Public probe to ${probeUrl} returned HTTP ${result.status} (app not live/deployed or route missing).`
         : authGated
         ? `Public probe to ${probeUrl} returned HTTP ${result.status}${result.location ? ` -> ${result.location}` : ''}: blocked by preview/login authentication gate.`
         : `Public probe to ${probeUrl} returned unexpected HTTP ${result.status}.`;
@@ -8715,6 +7376,7 @@ async function startServer() {
 
   app.delete('/api/cashier/webhooks', (_req, res) => {
     incomingWebhookCallbacks.length = 0;
+    scheduleCashierStateSave();
     return res.json({ ok: true });
   });
 
@@ -8726,6 +7388,7 @@ async function startServer() {
     if (scope === 'webhooks' || scope === 'all') {
       incomingWebhookCallbacks.length = 0;
     }
+    scheduleCashierStateSave();
     return res.json({ ok: true });
   });
 
@@ -9365,6 +8028,246 @@ async function startServer() {
     biometricStore.manualLockActive = true;
     saveBiometricStore(biometricStore);
     return res.json({ ok: true, isLocked: true });
+  });
+
+  app.post('/api/deriv/pat/authorize', async (req, res) => {
+    const body = (req.body || {}) as { token?: unknown; appId?: unknown };
+    const rawToken = typeof body.token === 'string' ? body.token.trim() : '';
+    const rawAppId = typeof body.appId === 'string' ? body.appId.trim() : '';
+    const resolvedAppId = rawAppId || cleanEnvVar(process.env.DERIV_APP_ID) || '1089';
+
+    if (!/^pat_[a-zA-Z0-9_-]{16,128}$/.test(rawToken)) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          'Invalid Deriv Personal Access Token format. Expected a token starting with "pat_" (from developers.deriv.com) or use a classic WebSocket API token.',
+      });
+    }
+
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(resolvedAppId)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Invalid Deriv-App-ID format. Use letters, numbers, underscores, or hyphens only.',
+      });
+    }
+
+    const headers = {
+      Authorization: `Bearer ${rawToken}`,
+      'Deriv-App-ID': resolvedAppId,
+      Accept: 'application/json',
+    };
+
+    try {
+      const [optionsRes, walletRes] = await Promise.all([
+        fetchTextWithTimeout('https://api.derivws.com/trading/v1/options/accounts', { method: 'GET', headers }, 7000),
+        fetchTextWithTimeout('https://api.derivws.com/wallet/v1/wallets', { method: 'GET', headers }, 7000),
+      ]);
+
+      const safeParseJson = (txt: string) => {
+        try {
+          return JSON.parse(txt);
+        } catch {
+          return null;
+        }
+      };
+
+      const optionsJson = optionsRes.ok ? safeParseJson(optionsRes.text) : null;
+      const walletJson = walletRes.ok ? safeParseJson(walletRes.text) : null;
+
+      const rawOptionsList: any[] = Array.isArray(optionsJson?.data)
+        ? optionsJson.data
+        : Array.isArray(optionsJson?.accounts)
+        ? optionsJson.accounts
+        : Array.isArray(optionsJson)
+        ? optionsJson
+        : [];
+
+      const rawWalletsList: any[] = Array.isArray(walletJson?.data)
+        ? walletJson.data
+        : Array.isArray(walletJson?.wallets)
+        ? walletJson.wallets
+        : Array.isArray(walletJson)
+        ? walletJson
+        : [];
+
+      if (optionsRes.ok || walletRes.ok) {
+        const scopes = ['read'];
+        if (optionsRes.ok) scopes.push('trade');
+        if (walletRes.ok) scopes.push('payments');
+
+        const mappedAccounts = [
+          ...rawOptionsList.map((a: any, idx: number) => ({
+            loginid: String(a.account_id || a.loginid || a.id || `CR-OPT-${idx + 1}`),
+            currency: String(a.currency || 'USD'),
+            is_virtual: String(a.account_type || a.type || '').toLowerCase() === 'demo' || Boolean(a.is_virtual),
+            account_type: String(a.account_type || 'options'),
+            landing_company_name: String(a.landing_company || a.jurisdiction || 'deriv'),
+            balance: Number(a.balance ?? 0),
+          })),
+          ...rawWalletsList.map((w: any, idx: number) => ({
+            loginid: String(w.wallet_id || w.id || `WLT-${idx + 1}`),
+            currency: String(w.currency || 'USD'),
+            is_virtual: false,
+            account_type: 'wallet',
+            landing_company_name: 'deriv-wallet',
+            balance: Number(w.balance ?? 0),
+          })),
+        ];
+
+        const preferredReal = mappedAccounts.find((a) => !a.is_virtual) || mappedAccounts[0];
+        return res.json({
+          ok: true,
+          authorize: {
+            loginid: preferredReal?.loginid || 'CR-PAT-VERIFIED',
+            fullname: 'Deriv PAT Account',
+            email: 'kiragunderi28@gmail.com',
+            currency: preferredReal?.currency || 'USD',
+            balance: Number.isFinite(preferredReal?.balance) ? preferredReal.balance : 0,
+            is_virtual: preferredReal ? (preferredReal.is_virtual ? 1 : 0) : 0,
+            isLiveVerified: true,
+            appId: resolvedAppId,
+            authMethod: 'PAT_REST',
+            scopes,
+            account_list: mappedAccounts,
+          },
+        });
+      }
+
+      const describeBody = (status: number, text: string) => {
+        const parsed = safeParseJson(text);
+        const msg =
+          parsed?.error?.message ||
+          parsed?.message ||
+          parsed?.detail ||
+          text.trim().slice(0, 180) ||
+          `HTTP ${status}`;
+        return `HTTP ${status} (${msg})`;
+      };
+
+      const optReason = describeBody(optionsRes.status, optionsRes.text);
+      const wltReason = describeBody(walletRes.status, walletRes.text);
+      const isAppInvalid =
+        walletRes.text.toLowerCase().includes('invalid application') ||
+        optionsRes.text.toLowerCase().includes('invalid application');
+      const isInsufficientScopes =
+        optionsRes.status === 403 ||
+        walletRes.status === 403 ||
+        optionsRes.text.toLowerCase().includes('insufficient scopes');
+
+      const hints: string[] = [];
+      if (isInsufficientScopes) {
+        hints.push(
+          'Re-create this Personal Access Token on developers.deriv.com with "read", "trade", and "payment" scopes enabled.'
+        );
+      }
+      if (isAppInvalid || resolvedAppId === '1089') {
+        hints.push(
+          `Legacy App ID "${resolvedAppId}" is not registered for developers.deriv.com PAT Wallet endpoints — enter your registered PAT App ID under "App ID (Customize)".`
+        );
+      }
+      hints.push('Or paste a classic WebSocket API token from app.deriv.com/account/api-token.');
+
+      return res.status(optionsRes.status === 403 || walletRes.status === 403 ? 403 : 401).json({
+        ok: false,
+        appIdTested: resolvedAppId,
+        optionsStatus: optionsRes.status,
+        walletStatus: walletRes.status,
+        error: `Deriv rejected this PAT (${optReason}; Wallet: ${wltReason}). ${hints.join(' ')}`,
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        ok: false,
+        error: err?.message || 'Unable to reach Deriv PAT API (https://api.derivws.com).',
+      });
+    }
+  });
+
+  app.post('/api/auth/sync', requireAuth, async (req: AuthRequest, res: Response) => {
+    const uid = req.user?.uid;
+    if (!uid) {
+      return res.status(401).json({ ok: false, error: 'Unauthorized' });
+    }
+    try {
+      const user = await getOrCreateUser(
+        uid,
+        req.user?.email || '',
+        typeof req.user?.name === 'string' ? req.user.name : undefined
+      );
+      return res.json({ ok: true, user });
+    } catch (error) {
+      console.error('Error syncing authenticated user:', error);
+      return res.status(500).json({ ok: false, error: 'Failed to synchronize account.' });
+    }
+  });
+
+  app.get('/api/ledger', requireAuth, async (req: AuthRequest, res: Response) => {
+    const uid = req.user?.uid;
+    if (!uid) {
+      return res.status(401).json({ ok: false, error: 'Unauthorized' });
+    }
+    try {
+      const entries = await listUserLedgerEntries(uid);
+      return res.json({ ok: true, entries });
+    } catch (error) {
+      console.error('Error loading user ledger entries:', error);
+      return res.status(500).json({ ok: false, error: 'Failed to load account ledger.' });
+    }
+  });
+
+  app.post('/api/ledger', requireAuth, async (req: AuthRequest, res: Response) => {
+    const uid = req.user?.uid;
+    if (!uid) {
+      return res.status(401).json({ ok: false, error: 'Unauthorized' });
+    }
+
+    const body = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as Record<string, unknown>;
+    const txRef = typeof body.txRef === 'string' ? body.txRef.trim() : '';
+    const channel = typeof body.channel === 'string' ? body.channel.trim() : '';
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
+    const status = typeof body.status === 'string' ? body.status.trim() : '';
+    const usdAmount = Number(body.usdAmount);
+    const kesAmount = Math.round(Number(body.kesAmount));
+    const destination = typeof body.destination === 'string' ? body.destination.trim() : undefined;
+    const receipt = typeof body.receipt === 'string' ? body.receipt.trim() : undefined;
+    const note = typeof body.note === 'string' ? body.note.trim() : undefined;
+
+    if (
+      !txRef ||
+      txRef.length > 128 ||
+      !channel ||
+      channel.length > 64 ||
+      !action ||
+      action.length > 64 ||
+      !status ||
+      status.length > 64 ||
+      !Number.isFinite(usdAmount) ||
+      usdAmount < 0 ||
+      !Number.isFinite(kesAmount) ||
+      kesAmount < 0
+    ) {
+      return res.status(400).json({ ok: false, error: 'Invalid ledger entry fields.' });
+    }
+
+    try {
+      const entry = await upsertUserLedgerEntry(uid, req.user?.email || '', {
+        txRef,
+        channel,
+        action,
+        status,
+        usdAmount,
+        kesAmount,
+        destination,
+        receipt,
+        note,
+      });
+      return res.status(201).json({ ok: true, entry });
+    } catch (error: any) {
+      if (typeof error?.message === 'string' && error.message.startsWith('Forbidden:')) {
+        return res.status(403).json({ ok: false, error: 'Forbidden' });
+      }
+      console.error('Error saving user ledger entry:', error);
+      return res.status(500).json({ ok: false, error: 'Failed to save ledger entry.' });
+    }
   });
 
   const httpServer = http.createServer(app);

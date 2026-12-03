@@ -25,6 +25,7 @@ export const DashboardHubView: React.FC = () => {
     updateBotStrategy,
     startBot,
     openCashier,
+    openKcbDebitDrawer,
     tradeSignals,
     executeSignalTrade,
     isAutoTradeActive,
@@ -394,7 +395,7 @@ export const DashboardHubView: React.FC = () => {
           <div className="flex items-center justify-between gap-2 p-3.5 rounded-2xl bg-white border border-slate-200/80 shadow-xs">
             <button
               type="button"
-              onClick={() => openCashier('deposit')}
+              onClick={() => openCashier('deriv_mpesa')}
               className="flex items-center gap-3 text-left cursor-pointer group flex-1 min-w-0"
             >
               <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
@@ -402,7 +403,7 @@ export const DashboardHubView: React.FC = () => {
               </div>
               <div className="min-w-0">
                 <div className="text-xs font-bold text-slate-900 group-hover:text-emerald-700 transition-colors truncate">
-                  M-Pesa, DP2P &amp; Cashier
+                  Deriv M-Pesa Cashier
                 </div>
                 <div className="text-[11px] text-slate-500 font-mono truncate">{safaricomPhone} · Direct Sync</div>
               </div>
@@ -410,10 +411,10 @@ export const DashboardHubView: React.FC = () => {
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                onClick={() => openCashier('dcash')}
-                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-mono text-[10px] font-bold cursor-pointer transition-colors"
+                onClick={openKcbDebitDrawer}
+                className="px-2.5 py-1.5 rounded-lg bg-[#004d25] hover:bg-[#006633] text-[#84bd00] font-mono text-[10px] font-bold cursor-pointer transition-colors"
               >
-                D Cash
+                KCB
               </button>
               <button
                 type="button"

@@ -204,10 +204,8 @@ export type TransactionType = 'DEPOSIT' | 'WITHDRAWAL';
 export type TransactionStatus = 'COMPLETED' | 'PROCESSING' | 'PENDING' | 'REJECTED';
 export type CashierMethod =
   | 'DERIV_REAL_ACCOUNT'
+  | 'DERIV_PAYMENT_AGENT'
   | 'MPESA'
-  | 'D_CASH'
-  | 'VALTEX'
-  | 'PAYHERO'
   | 'KCB_BANK'
   | 'AIRTEL_MONEY'
   | 'CRYPTO_USDT'
@@ -221,14 +219,21 @@ export type CashierMethod =
 export type MpesaGatewayStatus =
   | 'DARAJA_CONFIRMED'
   | 'AWAITING_MPESA_CALLBACK'
-  | 'VALTEX_CONFIRMED'
-  | 'AWAITING_VALTEX_CALLBACK'
-  | 'PAYHERO_CONFIRMED'
-  | 'AWAITING_PAYHERO_CALLBACK'
   | 'KCB_CONFIRMED'
   | 'AWAITING_KCB_CALLBACK'
   | 'GATEWAY_UNCONFIGURED'
   | 'DERIV_CASHIER_REQUIRED';
+
+export type TxLifecycleStage = 'INITIATED' | 'PROCESSING' | 'COMPLETED' | 'REJECTED';
+
+export interface TxLifecycleEvent {
+  id: string;
+  stage: TxLifecycleStage;
+  label: string;
+  detail?: string;
+  source?: string;
+  timestamp: number;
+}
 
 export interface CashierTransaction {
   id: string;
@@ -256,9 +261,6 @@ export interface CashierTransaction {
   safaricomConfirmationText?: string;
   receiverPublicName?: string;
   completedAtText?: string;
-  valtexAccountId?: string;
-  payheroChannelId?: string;
-  payheroAction?: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER';
   transferRail?: 'mobile' | 'paybill' | 'till' | 'bank';
   kcbAction?: 'DEPOSIT' | 'WITHDRAWAL' | 'TRANSFER';
   kcbTransferRail?: 'kcb_account' | 'paybill_522522' | 'kcb_vooma' | 'pesalink';
@@ -267,6 +269,8 @@ export interface CashierTransaction {
   standaloneTransfer?: boolean;
   fundingSource?: 'STANDALONE_GATEWAY' | 'DERIV_REAL';
   cashierUrl?: string;
+  waitingReasons?: string[];
+  lifecycleEvents?: TxLifecycleEvent[];
 }
 
 export interface VerifiedP2pReceiver {
@@ -283,9 +287,6 @@ export interface VerifiedP2pReceiver {
 
 export type DiagnosticChannel =
   | 'P2P'
-  | 'D_CASH'
-  | 'VALTEX'
-  | 'PAYHERO'
   | 'KCB_BANK'
   | 'MPESA_B2C'
   | 'MPESA_B2B'
@@ -327,9 +328,6 @@ export type WebhookCallbackKind =
   | 'MPESA_C2B_CONFIRMATION'
   | 'MPESA_BALANCE_RESULT'
   | 'MPESA_TX_STATUS_RESULT'
-  | 'DCASH_CALLBACK'
-  | 'VALTEX_CALLBACK'
-  | 'PAYHERO_CALLBACK'
   | 'KCB_CALLBACK';
 
 export interface WebhookCallbackEntry {
