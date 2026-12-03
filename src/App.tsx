@@ -23,6 +23,8 @@ import { BiometricProvider } from './context/BiometricContext';
 import { AuthProvider } from './context/AuthContext';
 import { BiometricLockScreen } from './components/BiometricLockScreen';
 import { BiometricSecurityModal, BiometricStepUpModal } from './components/BiometricSecurityModal';
+import { GoogleTasksView } from './components/GoogleTasksView';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { Bell, X } from 'lucide-react';
 
 const TerminalMain: React.FC = () => {
@@ -88,6 +90,10 @@ const TerminalMain: React.FC = () => {
     );
   }
 
+  if (activeView === 'tasks') {
+    return <GoogleTasksView />;
+  }
+
   // Standard Manual Trade Terminal View (Chart + Order Panel + Watchlist + Positions)
   return (
     <div className="flex-1 w-full p-2.5 sm:p-4 pb-24 grid grid-cols-1 lg:grid-cols-12 gap-3 max-w-[1680px] mx-auto overflow-hidden">
@@ -131,7 +137,9 @@ const AppShell: React.FC = () => {
         onOpenPlayStore={() => setIsPlayStoreOpen(true)}
       />
       <main className="flex-1 flex flex-col">
-        <TerminalMain />
+        <ErrorBoundary>
+          <TerminalMain />
+        </ErrorBoundary>
       </main>
 
       <BottomBotBar />

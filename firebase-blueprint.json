@@ -1,0 +1,128 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile synchronized for personal workspace features.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified user email address",
+          "maxLength": 320
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of profile creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update"
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "TaskNote": {
+      "title": "TaskNote",
+      "description": "Trading desk metadata linked to a Google Tasks item owned by the user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "googleTaskId": {
+          "type": "string",
+          "description": "Linked Google Tasks task ID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-=.:]+$"
+        },
+        "taskListId": {
+          "type": "string",
+          "description": "Linked Google Tasks task list ID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-=.:@]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Task title snapshot",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Associated market symbol (e.g. R_100, EURUSD)",
+          "maxLength": 32
+        },
+        "priority": {
+          "type": "string",
+          "description": "Trading desk priority",
+          "enum": ["low", "medium", "high"],
+          "maxLength": 16
+        },
+        "status": {
+          "type": "string",
+          "description": "Lifecycle status of the task note",
+          "enum": ["active", "archived"],
+          "maxLength": 16
+        },
+        "notes": {
+          "type": "string",
+          "description": "Trading desk checklist context",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update"
+        }
+      },
+      "required": [
+        "ownerId",
+        "googleTaskId",
+        "taskListId",
+        "title",
+        "priority",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private user profile documents strictly accessible only by the owner."
+    },
+    "/users/{userId}/taskNotes/{taskNoteId}": {
+      "schema": {
+        "$ref": "#/entities/TaskNote"
+      },
+      "description": "User-owned trading metadata notes attached to Google Tasks items."
+    }
+  }
+}

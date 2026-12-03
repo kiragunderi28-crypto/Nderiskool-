@@ -1,0 +1,162 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default deny all reads and writes
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string
+        && data.email.size() >= 1
+        && data.email.size() <= 320
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTaskNote(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'googleTaskId',
+          'taskListId',
+          'title',
+          'priority',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'googleTaskId',
+          'taskListId',
+          'title',
+          'symbol',
+          'priority',
+          'status',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.googleTaskId is string
+        && data.googleTaskId.size() >= 1
+        && data.googleTaskId.size() <= 128
+        && data.googleTaskId.matches('^[a-zA-Z0-9_\\-=.:]+$')
+        && data.taskListId is string
+        && data.taskListId.size() >= 1
+        && data.taskListId.size() <= 128
+        && data.taskListId.matches('^[a-zA-Z0-9_\\-=.:@]+$')
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && (!('symbol' in data) || (data.symbol is string && data.symbol.size() <= 32))
+        && data.priority in ['low', 'medium', 'high']
+        && data.status in ['active', 'archived']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']);
+
+      allow delete: if false;
+
+      match /taskNotes/{taskNoteId} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(taskNoteId)
+          && request.auth.uid == userId
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isSignedIn()
+          && request.auth.uid == userId
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskNoteId)
+          && isValidTaskNote(incoming(), userId)
+          && incoming().status == 'active'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskNoteId)
+          && isValidTaskNote(incoming(), userId)
+          && existing().ownerId == request.auth.uid
+          && existing().status != 'archived'
+          && incoming().ownerId == existing().ownerId
+          && incoming().googleTaskId == existing().googleTaskId
+          && incoming().taskListId == existing().taskListId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (incoming().status == 'active'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'symbol', 'priority', 'notes', 'updatedAt']))
+            ||
+            (incoming().status == 'archived'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskNoteId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}
