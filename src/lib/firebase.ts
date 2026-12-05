@@ -8,12 +8,31 @@ export const GOOGLE_TASKS_SCOPES = [
   'https://www.googleapis.com/auth/tasks.readonly',
 ] as const;
 
+export const GMAIL_SCOPES = [
+  'https://mail.google.com/',
+  'https://www.googleapis.com/auth/gmail.addons.current.action.compose',
+  'https://www.googleapis.com/auth/gmail.addons.current.message.action',
+  'https://www.googleapis.com/auth/gmail.addons.current.message.metadata',
+  'https://www.googleapis.com/auth/gmail.addons.current.message.readonly',
+  'https://www.googleapis.com/auth/gmail.compose',
+  'https://www.googleapis.com/auth/gmail.insert',
+  'https://www.googleapis.com/auth/gmail.labels',
+  'https://www.googleapis.com/auth/gmail.metadata',
+  'https://www.googleapis.com/auth/gmail.modify',
+  'https://www.googleapis.com/auth/gmail.readonly',
+  'https://www.googleapis.com/auth/gmail.send',
+  'https://www.googleapis.com/auth/gmail.settings.basic',
+  'https://www.googleapis.com/auth/gmail.settings.sharing',
+] as const;
+
+const ALL_WORKSPACE_SCOPES = [...GOOGLE_TASKS_SCOPES, ...GMAIL_SCOPES];
+
 const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 
 export const googleAuthProvider = new GoogleAuthProvider();
-for (const scope of GOOGLE_TASKS_SCOPES) {
+for (const scope of ALL_WORKSPACE_SCOPES) {
   googleAuthProvider.addScope(scope);
 }
 

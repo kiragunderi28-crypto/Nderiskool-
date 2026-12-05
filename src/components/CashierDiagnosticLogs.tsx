@@ -107,6 +107,17 @@ export const CashierDiagnosticLogs: React.FC = () => {
   const [callbackInputDirty, setCallbackInputDirty] = useState<boolean>(false);
   const [isSavingCallbackBase, setIsSavingCallbackBase] = useState<boolean>(false);
   const [isProbingCallbackBase, setIsProbingCallbackBase] = useState<boolean>(false);
+  const [isVerifyingMpesaCallbacks, setIsVerifyingMpesaCallbacks] = useState<boolean>(false);
+  const [mpesaVerifyEndpoints, setMpesaVerifyEndpoints] = useState<
+    Array<{
+      name: string;
+      path: string;
+      ok: boolean;
+      httpStatus: number;
+      resultCode?: unknown;
+      resultDesc?: string;
+    }>
+  >([]);
   const [callbackFeedback, setCallbackFeedback] = useState<{
     type: 'success' | 'warning' | 'error';
     text: string;
@@ -338,6 +349,31 @@ export const CashierDiagnosticLogs: React.FC = () => {
       setCallbackFeedback({ type: 'error', text: 'Unable to reach probe endpoint.' });
     } finally {
       setIsProbingCallbackBase(false);
+    }
+  };
+
+  const handleVerifyAllMpesaCallbacks = async () => {
+    setCallbackFeedback(null);
+    setIsVerifyingMpesaCallbacks(true);
+    try {
+      const res = await fetch('/api/mpesa/callback/test-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (Array.isArray(data?.endpoints)) {
+        setMpesaVerifyEndpoints(data.endpoints);
+      }
+      setCallbackFeedback({
+        type: data.localCallbacksOk && data.publicReachable ? 'success' : data.localCallbacksOk ? 'warning' : 'error',
+        text: data.summary || data.error || 'M-Pesa callback verification completed.',
+      });
+      await fetchBackendDiagnostics(true);
+    } catch {
+      setCallbackFeedback({ type: 'error', text: 'Unable to run M-Pesa callback verification suite.' });
+    } finally {
+      setIsVerifyingMpesaCallbacks(false);
     }
   };
 
@@ -689,6 +725,16 @@ export const CashierDiagnosticLogs: React.FC = () => {
       url: health?.callbackUrls?.stkCallbackUrl || '/api/mpesa/callback',
     },
     {
+      key: 'c2bValidation',
+      label: 'M-Pesa C2B ValidationURL',
+      url: health?.callbackUrls?.c2bValidationUrl || '/api/mpesa/c2b-validation',
+    },
+    {
+      key: 'c2bConfirmation',
+      label: 'M-Pesa C2B ConfirmationURL',
+      url: health?.callbackUrls?.c2bConfirmationUrl || '/api/mpesa/c2b-confirmation',
+    },
+    {
       key: 'kcbDeposit',
       label: 'KCB iBank Deposit URL',
       url: health?.callbackUrls?.kcbDepositUrl || health?.kcbUrls?.depositUrl || '/api/kcb/deposit',
@@ -1038,10 +1084,19 @@ export const CashierDiagnosticLogs: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleProbeCallbackReachability}
-                  disabled={isProbingCallbackBase}
+                  disabled={isProbingCallbackBase || isVerifyingMpesaCallbacks}
                   className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
                 >
                   {isProbingCallbackBase ? 'Testing...' : 'Test Reachability'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleVerifyAllMpesaCallbacks}
+                  disabled={isVerifyingMpesaCallbacks || isProbingCallbackBase}
+                  className="px-2.5 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-bold cursor-pointer disabled:opacity-50"
+                  title="Verifies all 5 M-Pesa webhook handlers (STK, B2C, B2B, C2B Validation & C2B Confirmation) without creating synthetic ledger entries"
+                >
+                  {isVerifyingMpesaCallbacks ? 'Verifying 5/5...' : 'Verify M-Pesa Callbacks'}
                 </button>
                 {health?.callbackConfig?.runtimeOverrideUrl && (
                   <button
@@ -1069,9 +1124,32 @@ export const CashierDiagnosticLogs: React.FC = () => {
                 </div>
               )}
 
+              {mpesaVerifyEndpoints.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                  {mpesaVerifyEndpoints.map((ep) => (
+                    <span
+                      key={ep.path}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-semibold ${
+                        ep.ok
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-rose-50 border-rose-200 text-rose-800'
+                      }`}
+                    >
+                      {ep.ok ? <CheckCircle2 className="w-3 h-3" /> : <XCircle className="w-3 h-3" />}
+                      <span>
+                        {ep.name}: HTTP {ep.httpStatus}
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              )}
+
               {health?.callbackConfig?.warning && (
-                <p className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-snug">
-                  {health.callbackConfig.warning}
+                <p className="text-[10px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-snug">
+                  {health.callbackConfig.warning} (Note: AI Studio <strong>Share</strong> URLs{' '}
+                  <code className="font-mono">ais-pre-*</code> still enforce Google login; use{' '}
+                  <strong>Deploy to Cloud Run</strong> with unauthenticated access allowed for live Safaricom push
+                  delivery. Active STK Query polling still verifies deposits while auth-gated.)
                 </p>
               )}
             </form>

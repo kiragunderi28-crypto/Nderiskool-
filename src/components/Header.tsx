@@ -29,6 +29,7 @@ import {
   Landmark,
   LogIn,
   CheckSquare,
+  Mail,
 } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton';
 import { useBiometric } from '../context/BiometricContext';
@@ -107,7 +108,7 @@ export const Header: React.FC<{
         };
 
   const navItems: Array<{
-    id: 'dashboard' | 'terminal' | 'accumulators' | 'bot' | 'autotrade' | 'orders' | 'analytics' | 'tasks';
+    id: 'dashboard' | 'terminal' | 'accumulators' | 'bot' | 'autotrade' | 'orders' | 'analytics' | 'tasks' | 'gmail';
     label: string;
     icon: React.ReactNode;
     dot?: boolean;
@@ -120,6 +121,7 @@ export const Header: React.FC<{
     { id: 'orders', label: 'Positions', icon: <ListOrdered className="w-3.5 h-3.5" /> },
     { id: 'analytics', label: 'Analytics', icon: <BarChart3 className="w-3.5 h-3.5" /> },
     { id: 'tasks', label: 'Google Tasks', icon: <CheckSquare className="w-3.5 h-3.5" /> },
+    { id: 'gmail', label: 'Gmail', icon: <Mail className="w-3.5 h-3.5" /> },
   ];
 
   return (

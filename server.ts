@@ -49,6 +49,8 @@ try {
     hydrateIfInvalid('MPESA_INITIATOR_PASSWORD', (cur) => !cur || cur.includes('*'));
     hydrateIfInvalid('MPESA_CERT_PEM', (cur) => !cur);
     hydrateIfInvalid('MPESA_B2C_COMMAND_ID', (cur) => !cur || cur === '4638');
+    hydrateIfInvalid('KCB_CONSUMER_KEY', (cur) => !cur || cur.includes('*') || cur !== (parsedEnv.KCB_CONSUMER_KEY || '').trim());
+    hydrateIfInvalid('KCB_CONSUMER_SECRET', (cur) => !cur || cur.includes('*') || cur !== (parsedEnv.KCB_CONSUMER_SECRET || '').trim());
   }
 } catch {
   // ignore missing or unreadable .env
@@ -332,7 +334,7 @@ async function fetchTextWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs = 6000
-): Promise<{ ok: boolean; status: number; statusText: string; text: string }> {
+): Promise<{ ok: boolean; status: number; statusText: string; text: string; location?: string }> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -340,7 +342,13 @@ async function fetchTextWithTimeout(
       (async () => {
         const res = await fetch(url, { ...init, signal: controller.signal });
         const text = await res.text();
-        return { ok: res.ok, status: res.status, statusText: res.statusText, text };
+        return {
+          ok: res.ok,
+          status: res.status,
+          statusText: res.statusText,
+          text,
+          location: res.headers.get('location') || undefined,
+        };
       })(),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
@@ -3817,39 +3825,44 @@ async function startServer() {
 
   app.post('/api/mpesa/c2b-confirmation', (req, res) => {
     const body = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as Record<string, unknown>;
+    const isSelfTest = String(req.headers['x-nderiskool-self-test'] || '') === '1';
     const transId = String(body.TransID || `C2B-${Date.now()}`);
     const amountKes = Math.round(Number(body.TransAmount || 0));
     const msisdn = String(body.MSISDN || '');
     const billRef = body.BillRefNumber ? String(body.BillRefNumber) : undefined;
 
-    const c2bRecord: MpesaTxRecord = {
-      id: transId,
-      type: 'C2B_DEPOSIT',
-      phone: msisdn,
-      accountReference: billRef,
-      usdAmount: Number((amountKes / 129.5).toFixed(2)),
-      kesAmount: amountKes,
-      loginId: billRef,
-      status: 'COMPLETED',
-      callbackVerified: true,
-      verificationSource: 'SAFARICOM_C2B_CALLBACK',
-      resultCode: 0,
-      mpesaReceipt: transId,
-      resultDesc: `Safaricom C2B Payment confirmed (${transId}) · Acc: ${billRef || 'N/A'}`,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    mpesaTransactions.set(transId, c2bRecord);
-    broadcastMpesaTxUpdate(c2bRecord);
+    if (!isSelfTest) {
+      const c2bRecord: MpesaTxRecord = {
+        id: transId,
+        type: 'C2B_DEPOSIT',
+        phone: msisdn,
+        accountReference: billRef,
+        usdAmount: Number((amountKes / 129.5).toFixed(2)),
+        kesAmount: amountKes,
+        loginId: billRef,
+        status: 'COMPLETED',
+        callbackVerified: true,
+        verificationSource: 'SAFARICOM_C2B_CALLBACK',
+        resultCode: 0,
+        mpesaReceipt: transId,
+        resultDesc: `Safaricom C2B Payment confirmed (${transId}) · Acc: ${billRef || 'N/A'}`,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      mpesaTransactions.set(transId, c2bRecord);
+      broadcastMpesaTxUpdate(c2bRecord);
+    }
 
     const rawEntry = recordIncomingWebhook(req as Request & { rawBody?: string }, {
       kind: 'MPESA_C2B_CONFIRMATION',
       endpoint: '/api/mpesa/c2b-confirmation',
       reference: transId,
       resultCode: 0,
-      resultDesc: `C2B KES ${amountKes} confirmed for ${billRef || msisdn}`,
-      mpesaReceipt: transId,
-      matchedTransaction: true,
+      resultDesc: isSelfTest
+        ? `Self-test C2B confirmation check (${transId}) — no ledger record created`
+        : `C2B KES ${amountKes} confirmed for ${billRef || msisdn}`,
+      mpesaReceipt: isSelfTest ? undefined : transId,
+      matchedTransaction: !isSelfTest,
     });
 
     recordCashierDiagnostic({
@@ -3859,9 +3872,11 @@ async function startServer() {
       httpStatus: 200,
       outcome: 'OK',
       phoneOrTarget: msisdn,
-      kesAmount: amountKes,
+      kesAmount: isSelfTest ? 0 : amountKes,
       reference: rawEntry.reference,
-      summary: `Safaricom C2B Payment confirmed (${transId}) · KES ${amountKes}`,
+      summary: isSelfTest
+        ? `M-Pesa C2B Confirmation self-test verified (${transId}; ledger untouched)`
+        : `Safaricom C2B Payment confirmed (${transId}) · KES ${amountKes}`,
       responsePayload:
         typeof req.body === 'object' && req.body !== null ? (req.body as Record<string, unknown>) : { raw: req.body },
     });
@@ -6994,6 +7009,216 @@ async function startServer() {
     });
   });
 
+  app.post('/api/mpesa/callback/test-verify', async (req, res) => {
+    const cfg = getDarajaConfig();
+    const publicBase = resolvePublicBaseUrl(req, cfg.appUrl, cfg.callbackBaseUrl);
+    const pingRef = `MPESA-CB-VERIFY-${Date.now().toString(36).toUpperCase()}`;
+    const baseLocal = `http://127.0.0.1:${PORT}`;
+    const selfTestHeaders = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-Nderiskool-Self-Test': '1',
+    };
+
+    const probes: Array<{
+      name: string;
+      path: string;
+      payload: Record<string, unknown>;
+    }> = [
+      {
+        name: 'STK Callback',
+        path: '/api/mpesa/callback',
+        payload: {
+          Body: {
+            stkCallback: {
+              MerchantRequestID: `MR-${pingRef}`,
+              CheckoutRequestID: `CHK-${pingRef}`,
+              ResultCode: 0,
+              ResultDesc: 'STK self-test loopback check (unmatched ref — no balance changed)',
+              CallbackMetadata: {
+                Item: [
+                  { Name: 'Amount', Value: 0 },
+                  { Name: 'MpesaReceiptNumber', Value: 'PINGSTK000' },
+                ],
+              },
+            },
+          },
+        },
+      },
+      {
+        name: 'B2C Result',
+        path: '/api/mpesa/b2c-result',
+        payload: {
+          Result: {
+            ResultType: 0,
+            ResultCode: 0,
+            ResultDesc: 'B2C self-test loopback check (unmatched ref — no balance changed)',
+            OriginatorConversationID: `ORIG-${pingRef}`,
+            ConversationID: `CONV-${pingRef}`,
+            TransactionID: 'PINGB2C000',
+            ResultParameters: {
+              ResultParameter: [{ Key: 'TransactionAmount', Value: 0 }],
+            },
+          },
+        },
+      },
+      {
+        name: 'B2B Result',
+        path: '/api/mpesa/b2b-result',
+        payload: {
+          Result: {
+            ResultType: 0,
+            ResultCode: 0,
+            ResultDesc: 'B2B self-test loopback check (unmatched ref — no balance changed)',
+            OriginatorConversationID: `B2B-ORIG-${pingRef}`,
+            ConversationID: `B2B-CONV-${pingRef}`,
+            TransactionID: 'PINGB2B000',
+            ResultParameters: {
+              ResultParameter: [{ Key: 'Amount', Value: 0 }],
+            },
+          },
+        },
+      },
+      {
+        name: 'C2B Validation',
+        path: '/api/mpesa/c2b-validation',
+        payload: {
+          TransactionType: 'Pay Bill',
+          TransID: `C2BV-${pingRef}`,
+          TransAmount: '100.00',
+          BillRefNumber: 'SELF-TEST',
+          MSISDN: '254700000000',
+        },
+      },
+      {
+        name: 'C2B Confirmation',
+        path: '/api/mpesa/c2b-confirmation',
+        payload: {
+          TransactionType: 'Pay Bill',
+          TransID: `C2BC-${pingRef}`,
+          TransAmount: '100.00',
+          BillRefNumber: 'SELF-TEST',
+          MSISDN: '254700000000',
+        },
+      },
+    ];
+
+    const endpoints: Array<{
+      name: string;
+      path: string;
+      ok: boolean;
+      httpStatus: number;
+      resultCode?: unknown;
+      resultDesc?: string;
+    }> = [];
+
+    for (const p of probes) {
+      try {
+        const localRes = await fetchTextWithTimeout(
+          `${baseLocal}${p.path}`,
+          {
+            method: 'POST',
+            headers: selfTestHeaders,
+            body: JSON.stringify(p.payload),
+          },
+          4000
+        );
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(localRes.text) as Record<string, unknown>;
+        } catch {
+          parsed = {};
+        }
+        const ok = localRes.ok && (parsed.ResultCode === 0 || String(parsed.ResultCode) === '0');
+        endpoints.push({
+          name: p.name,
+          path: p.path,
+          ok,
+          httpStatus: localRes.status,
+          resultCode: parsed.ResultCode,
+          resultDesc: parsed.ResultDesc ? String(parsed.ResultDesc) : undefined,
+        });
+      } catch (err: any) {
+        endpoints.push({
+          name: p.name,
+          path: p.path,
+          ok: false,
+          httpStatus: 502,
+          resultDesc: err?.message || 'Local dispatch failed',
+        });
+      }
+    }
+
+    const localCallbacksOk = endpoints.length === probes.length && endpoints.every((e) => e.ok);
+    const authGated = isPreviewAuthGatedUrl(publicBase);
+    let publicReachable = false;
+    let publicStatus = 0;
+    let publicLocation: string | undefined;
+    let publicError: string | undefined;
+
+    if (publicBase && /^https?:\/\//i.test(publicBase)) {
+      try {
+        const pubRes = await fetchTextWithTimeout(
+          `${publicBase}/api/mpesa/callback-health`,
+          { method: 'GET', redirect: 'manual', headers: { Accept: 'application/json' } },
+          4500
+        );
+        publicStatus = pubRes.status;
+        publicLocation = pubRes.location;
+        if (pubRes.ok) {
+          const parsed = JSON.parse(pubRes.text) as { ok?: boolean };
+          publicReachable = parsed?.ok === true;
+        }
+      } catch (err: any) {
+        publicReachable = false;
+        publicError = err?.message || 'External probe failed';
+      }
+    }
+
+    const passedCount = endpoints.filter((e) => e.ok).length;
+    const summary = !localCallbacksOk
+      ? `${passedCount}/${endpoints.length} local M-Pesa callback handlers passed.`
+      : publicReachable
+      ? `All ${endpoints.length}/5 M-Pesa callback endpoints verified locally AND ${publicBase}/api/mpesa/callback-health is publicly reachable (HTTP 200 JSON).`
+      : `All ${endpoints.length}/5 M-Pesa callback handlers returned HTTP 200 ResultCode:0 locally, but external delivery to ${publicBase || '(unset)'} is blocked (${
+          authGated
+            ? `HTTP ${publicStatus || 302}${publicLocation ? ` -> ${publicLocation}` : ''} preview/Share login gate; use Cloud Run Deploy (unauthenticated) or public HTTPS DNS in MPESA_CALLBACK_BASE_URL`
+            : publicError || `HTTP ${publicStatus || 'unreachable'}`
+        }).`;
+
+    recordCashierDiagnostic({
+      channel: 'MPESA_STK',
+      method: 'POST',
+      endpoint: '/api/mpesa/callback/test-verify',
+      httpStatus: localCallbacksOk ? 200 : 502,
+      outcome: localCallbacksOk ? (publicReachable ? 'OK' : 'WARNING') : 'REJECTED',
+      reference: pingRef,
+      summary,
+      responsePayload: {
+        localCallbacksOk,
+        endpoints,
+        publicBaseUrl: publicBase || null,
+        publicReachable,
+        publicStatus,
+        publicLocation,
+        callbackAuthGated: authGated,
+      },
+    });
+
+    return res.status(localCallbacksOk ? 200 : 502).json({
+      ok: localCallbacksOk,
+      localCallbacksOk,
+      endpoints,
+      publicBaseUrl: publicBase || '',
+      publicReachable,
+      publicStatus,
+      publicLocation,
+      publicError,
+      callbackAuthGated: authGated,
+      summary,
+    });
+  });
+
   // Real-Time Cashier Diagnostic Logs & Gateway Readiness
   app.get('/api/cashier/diagnostics', (req, res) => {
     const cfg = getDarajaConfig();
@@ -7029,7 +7254,7 @@ async function startServer() {
           warning: !publicBase
             ? 'No public HTTPS callback base URL could be resolved.'
             : isPreviewAuthGatedUrl(publicBase)
-            ? 'Active base URL is an auth-gated preview or localhost URL. Configure a public HTTPS URL in MPESA_CALLBACK_BASE_URL for external Safaricom/KCB webhooks.'
+            ? 'Active URL is an AI Studio preview/Share link (ais-dev-* / ais-pre-*) gated by Google login (HTTP 302 -> /__cookie_check.html), so Safaricom/KCB webhooks cannot deliver externally. Deploy to Cloud Run (unauthenticated) or set MPESA_CALLBACK_BASE_URL to a public HTTPS domain with valid DNS.'
             : !/^https:\/\//i.test(publicBase)
             ? 'Callback base URL must use https:// for production Safaricom Daraja and KCB Buni webhooks.'
             : null,
@@ -7076,7 +7301,7 @@ async function startServer() {
       warning: !publicBase
         ? 'No public HTTPS callback base URL resolved.'
         : callbackAuthGated
-        ? 'Active callback base URL is a private/preview URL. Set MPESA_CALLBACK_BASE_URL to an unauthenticated public HTTPS domain or tunnel.'
+        ? 'Active URL is an AI Studio preview/Share link (ais-dev-* / ais-pre-*) gated by Google login (HTTP 302 -> /__cookie_check.html). Deploy to Cloud Run (unauthenticated) or set MPESA_CALLBACK_BASE_URL to a public HTTPS domain with valid DNS.'
         : !isHttps
         ? 'Production Safaricom Daraja and KCB Buni require https:// webhook URLs.'
         : null,
@@ -7320,7 +7545,7 @@ async function startServer() {
         : notDeployed
         ? `Public probe to ${probeUrl} returned HTTP ${result.status} (app not live/deployed or route missing).`
         : authGated
-        ? `Public probe to ${probeUrl} returned HTTP ${result.status}${result.location ? ` -> ${result.location}` : ''}: blocked by preview/login authentication gate.`
+        ? `Public probe to ${probeUrl} returned HTTP ${result.status}${result.location ? ` -> ${result.location}` : ''}: AI Studio preview/Share URLs require Google login. Deploy to Cloud Run (allow unauthenticated) or set MPESA_CALLBACK_BASE_URL to a public HTTPS domain.`
         : `Public probe to ${probeUrl} returned unexpected HTTP ${result.status}.`;
 
       recordCashierDiagnostic({

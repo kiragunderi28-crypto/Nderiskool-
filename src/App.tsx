@@ -24,6 +24,7 @@ import { AuthProvider } from './context/AuthContext';
 import { BiometricLockScreen } from './components/BiometricLockScreen';
 import { BiometricSecurityModal, BiometricStepUpModal } from './components/BiometricSecurityModal';
 import { GoogleTasksView } from './components/GoogleTasksView';
+import { GmailView } from './components/GmailView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Bell, X } from 'lucide-react';
 
@@ -92,6 +93,10 @@ const TerminalMain: React.FC = () => {
 
   if (activeView === 'tasks') {
     return <GoogleTasksView />;
+  }
+
+  if (activeView === 'gmail') {
+    return <GmailView />;
   }
 
   // Standard Manual Trade Terminal View (Chart + Order Panel + Watchlist + Positions)

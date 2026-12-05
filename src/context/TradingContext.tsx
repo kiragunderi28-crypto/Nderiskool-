@@ -149,8 +149,8 @@ interface TradingContextType {
   // Audio & UI
   isMuted: boolean;
   toggleMute: () => void;
-  activeView: 'dashboard' | 'terminal' | 'accumulators' | 'bot' | 'autotrade' | 'watchlist' | 'orders' | 'analytics' | 'calendar' | 'tasks';
-  setActiveView: (view: 'dashboard' | 'terminal' | 'accumulators' | 'bot' | 'autotrade' | 'watchlist' | 'orders' | 'analytics' | 'calendar' | 'tasks') => void;
+  activeView: 'dashboard' | 'terminal' | 'accumulators' | 'bot' | 'autotrade' | 'watchlist' | 'orders' | 'analytics' | 'calendar' | 'tasks' | 'gmail';
+  setActiveView: (view: 'dashboard' | 'terminal' | 'accumulators' | 'bot' | 'autotrade' | 'watchlist' | 'orders' | 'analytics' | 'calendar' | 'tasks' | 'gmail') => void;
   isConnectModalOpen: boolean;
   setIsConnectModalOpen: (open: boolean) => void;
   isProfileModalOpen: boolean;
@@ -493,7 +493,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [executionSpeed, setExecutionSpeed] = useState<'NORMAL' | 'FAST'>('FAST');
-  const [activeView, setActiveView] = useState<'dashboard' | 'terminal' | 'accumulators' | 'bot' | 'autotrade' | 'watchlist' | 'orders' | 'analytics' | 'calendar' | 'tasks'>('dashboard');
+  const [activeView, setActiveView] = useState<'dashboard' | 'terminal' | 'accumulators' | 'bot' | 'autotrade' | 'watchlist' | 'orders' | 'analytics' | 'calendar' | 'tasks' | 'gmail'>('dashboard');
   const [isConnectModalOpen, setIsConnectModalOpen] = useState<boolean>(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState<boolean>(false);
   const [isWsConnected, setIsWsConnected] = useState<boolean>(false);
