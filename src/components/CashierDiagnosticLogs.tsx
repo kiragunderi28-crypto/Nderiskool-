@@ -24,6 +24,8 @@ import {
   Link2,
   Webhook,
   Send,
+  Lock,
+  Settings,
 } from 'lucide-react';
 
 interface BackendDiagnosticsHealth {
@@ -95,7 +97,7 @@ export const CashierDiagnosticLogs: React.FC = () => {
   const [isProbing, setIsProbing] = useState<boolean>(false);
   const [isSendingWebhookTest, setIsSendingWebhookTest] = useState<boolean>(false);
   const [autoPoll, setAutoPoll] = useState<boolean>(true);
-  const [activeView, setActiveView] = useState<'ALL' | 'WEBHOOKS' | 'RESPONSES'>('ALL');
+  const [activeView, setActiveView] = useState<'ALL' | 'WEBHOOKS' | 'RESPONSES' | 'ENV_AUDIT'>('ALL');
   const [webhookKindFilter, setWebhookKindFilter] = useState<'ALL' | WebhookCallbackKind>('ALL');
   const [channelFilter, setChannelFilter] = useState<'ALL' | DiagnosticChannel | 'DERIV_SOURCE'>('ALL');
   const [outcomeFilter, setOutcomeFilter] = useState<'ALL' | 'ISSUES' | 'HEALTHY'>('ALL');
@@ -123,15 +125,72 @@ export const CashierDiagnosticLogs: React.FC = () => {
     text: string;
   } | null>(null);
 
+  const [envAudit, setEnvAudit] = useState<{
+    nonSecrets: Array<{
+      key: string;
+      group: string;
+      effectiveValue: string;
+      rawValue: string;
+      editableKey: string;
+      warning: string | null;
+    }>;
+    hiddenSecrets: Array<{
+      key: string;
+      group: string;
+      configured: boolean;
+      status: 'SET' | 'WARNING' | 'MISSING';
+      note: string;
+    }>;
+  } | null>(null);
+  const [nonSecretForm, setNonSecretForm] = useState<{
+    mpesaEnv: string;
+    transactionType: string;
+    storeNumber: string;
+    tillNumber: string;
+    b2cShortcode: string;
+    b2cCommandId: string;
+    b2bShortcode: string;
+    b2bCommandId: string;
+    kcbBuniEnv: string;
+    kcbBuniBaseUrl: string;
+    kcbPaybill: string;
+    kcbCompanyCode: string;
+    kcbMerchantId: string;
+  }>({
+    mpesaEnv: 'production',
+    transactionType: 'CustomerBuyGoodsOnline',
+    storeNumber: '',
+    tillNumber: '',
+    b2cShortcode: '',
+    b2cCommandId: 'BusinessPayment',
+    b2bShortcode: '',
+    b2bCommandId: 'BusinessPayBill',
+    kcbBuniEnv: 'production',
+    kcbBuniBaseUrl: 'https://api.buni.kcbgroup.com',
+    kcbPaybill: '522522',
+    kcbCompanyCode: '',
+    kcbMerchantId: '',
+  });
+  const [nonSecretFormDirty, setNonSecretFormDirty] = useState<boolean>(false);
+  const [isSavingNonSecrets, setIsSavingNonSecrets] = useState<boolean>(false);
+  const [nonSecretFeedback, setNonSecretFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   const hasRealDerivToken = Boolean(realAccount.token && realAccount.token !== 'CR-NDERISKOOL-LIVE');
 
   const fetchBackendDiagnostics = useCallback(
     async (silent = false) => {
       if (!silent) setIsLoading(true);
       try {
-        const res = await fetch('/api/cashier/diagnostics');
-        if (res.ok) {
-          const data = await res.json();
+        const [diagRes, auditRes, tillRes] = await Promise.all([
+          fetch('/api/cashier/diagnostics'),
+          fetch('/api/cashier/env-audit'),
+          fetch('/api/mpesa/till-config'),
+        ]);
+        if (diagRes.ok) {
+          const data = await diagRes.json();
           if (data?.health) {
             setHealth(data.health);
             if (!callbackInputDirty) {
@@ -147,13 +206,40 @@ export const CashierDiagnosticLogs: React.FC = () => {
           if (Array.isArray(data?.webhookCallbacks)) setWebhookCallbacks(data.webhookCallbacks);
           setLastUpdated(Date.now());
         }
+        if (auditRes.ok) {
+          const auditData = await auditRes.json();
+          if (Array.isArray(auditData?.nonSecrets) && Array.isArray(auditData?.hiddenSecrets)) {
+            setEnvAudit({
+              nonSecrets: auditData.nonSecrets,
+              hiddenSecrets: auditData.hiddenSecrets,
+            });
+          }
+        }
+        if (tillRes.ok && !nonSecretFormDirty) {
+          const td = await tillRes.json();
+          setNonSecretForm({
+            mpesaEnv: td.mpesaEnv || 'production',
+            transactionType: td.stkTransactionType || 'CustomerBuyGoodsOnline',
+            storeNumber: td.storeNumber || td.shortcode || '',
+            tillNumber: td.tillNumber || '',
+            b2cShortcode: td.b2cShortcode || '',
+            b2cCommandId: td.b2cCommandId || 'BusinessPayment',
+            b2bShortcode: td.b2bShortcode || '',
+            b2bCommandId: td.b2bCommandId || 'BusinessPayBill',
+            kcbBuniEnv: td.kcbBuniEnv || 'production',
+            kcbBuniBaseUrl: td.kcbBuniBaseUrl || 'https://api.buni.kcbgroup.com',
+            kcbPaybill: td.kcbPaybill || '522522',
+            kcbCompanyCode: td.kcbCompanyCode || '',
+            kcbMerchantId: td.kcbMerchantId || '',
+          });
+        }
       } catch {
         // Backend unreachable
       } finally {
         if (!silent) setIsLoading(false);
       }
     },
-    [callbackInputDirty]
+    [callbackInputDirty, nonSecretFormDirty]
   );
 
   useEffect(() => {
@@ -374,6 +460,37 @@ export const CashierDiagnosticLogs: React.FC = () => {
       setCallbackFeedback({ type: 'error', text: 'Unable to run M-Pesa callback verification suite.' });
     } finally {
       setIsVerifyingMpesaCallbacks(false);
+    }
+  };
+
+  const handleSaveNonSecretConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNonSecretFeedback(null);
+    setIsSavingNonSecrets(true);
+    try {
+      const res = await fetch('/api/mpesa/till-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(nonSecretForm),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setNonSecretFeedback({
+          type: 'error',
+          text: data.error || 'Failed to update non-secret cashier settings.',
+        });
+      } else {
+        setNonSecretFormDirty(false);
+        setNonSecretFeedback({
+          type: 'success',
+          text: `Saved non-secret config (Store #${data.storeNumber}, Till #${data.tillNumber}, B2C #${data.b2cShortcode}, B2B #${data.b2bShortcode}, KCB Paybill #${data.kcbPaybill}).`,
+        });
+        await fetchBackendDiagnostics(true);
+      }
+    } catch {
+      setNonSecretFeedback({ type: 'error', text: 'Network error saving configuration.' });
+    } finally {
+      setIsSavingNonSecrets(false);
     }
   };
 
@@ -969,11 +1086,287 @@ export const CashierDiagnosticLogs: React.FC = () => {
           >
             API &amp; WS Stream ({mergedLogs.length})
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveView('ENV_AUDIT')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-bold cursor-pointer transition-colors ${
+              activeView === 'ENV_AUDIT'
+                ? 'bg-[#0b1930] text-white'
+                : 'bg-slate-50 text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            <Settings className="w-3 h-3 text-[#2bbbad]" />
+            <span>Env &amp; Secrets Audit</span>
+          </button>
         </div>
         <span className="text-slate-500 px-2 tabular-nums">
           {lastUpdated ? `Synced ${new Date(lastUpdated).toLocaleTimeString()}` : 'Syncing...'}
         </span>
       </div>
+
+      {/* ENVIRONMENT & SECRETS AUDIT (EDITABLE NON-SECRETS + MASKED HIDDEN SECRETS) */}
+      {(activeView === 'ALL' || activeView === 'ENV_AUDIT') && envAudit && (
+        <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
+          <div className="p-3.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Settings className="w-4 h-4 text-[#0b1930]" />
+              <div>
+                <h4 className="font-bold text-slate-900 text-xs">
+                  Environment Variables &amp; AI Studio Secrets Audit
+                </h4>
+                <p className="text-[10px] text-slate-500">
+                  Change non-secret routing settings here; sensitive keys &amp; passwords remain hidden in AI Studio Secrets.
+                </p>
+              </div>
+            </div>
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-200/80 text-slate-700 font-mono text-[9px] font-bold">
+              <Lock className="w-3 h-3" />
+              <span>KEYS MASKED SERVER-SIDE</span>
+            </span>
+          </div>
+
+          <div className="p-3.5 space-y-4">
+            {/* Editable Non-Secret Configuration */}
+            <form onSubmit={handleSaveNonSecretConfig} className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h5 className="font-bold text-slate-800 text-[11px] uppercase tracking-wider">
+                  Editable Non-Secret Settings (Runtime Overrides)
+                </h5>
+                <button
+                  type="submit"
+                  disabled={isSavingNonSecrets}
+                  className="px-3 py-1.5 rounded-lg bg-[#0b1930] hover:bg-slate-800 text-white font-mono text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {isSavingNonSecrets ? 'Saving...' : 'Save Non-Secret Settings'}
+                </button>
+              </div>
+
+              {nonSecretFeedback && (
+                <div
+                  className={`px-2.5 py-1.5 rounded-lg border font-mono text-[10px] ${
+                    nonSecretFeedback.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-rose-50 border-rose-200 text-rose-800'
+                  }`}
+                >
+                  {nonSecretFeedback.text}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 font-mono text-[10px]">
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-bold">MPESA_ENV</span>
+                  <select
+                    value={nonSecretForm.mpesaEnv}
+                    onChange={(e) => {
+                      setNonSecretForm((p) => ({ ...p, mpesaEnv: e.target.value }));
+                      setNonSecretFormDirty(true);
+                    }}
+                    className="w-full px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-slate-900"
+                  >
+                    <option value="production">production</option>
+                    <option value="sandbox">sandbox</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-bold">MPESA_TRANSACTION_TYPE</span>
+                  <select
+                    value={nonSecretForm.transactionType}
+                    onChange={(e) => {
+                      setNonSecretForm((p) => ({ ...p, transactionType: e.target.value }));
+                      setNonSecretFormDirty(true);
+                    }}
+                    className="w-full px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-slate-900"
+                  >
+                    <option value="CustomerBuyGoodsOnline">CustomerBuyGoodsOnline</option>
+                    <option value="CustomerPayBillOnline">CustomerPayBillOnline</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-bold">MPESA_SHORTCODE / STORE_NUMBER</span>
+                  <input
+                    type="text"
+                    value={nonSecretForm.storeNumber}
+                    onChange={(e) => {
+                      setNonSecretForm((p) => ({ ...p, storeNumber: e.target.value }));
+                      setNonSecretFormDirty(true);
+                    }}
+                    placeholder="1470353"
+                    className="w-full px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-slate-900"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-bold">MPESA_TILL_NUMBER</span>
+                  <input
+                    type="text"
+                    value={nonSecretForm.tillNumber}
+                    onChange={(e) => {
+                      setNonSecretForm((p) => ({ ...p, tillNumber: e.target.value }));
+                      setNonSecretFormDirty(true);
+                    }}
+                    placeholder="1953263"
+                    className="w-full px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-slate-900"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-bold">MPESA_B2C_SHORTCODE</span>
+                  <input
+                    type="text"
+                    value={nonSecretForm.b2cShortcode}
+                    onChange={(e) => {
+                      setNonSecretForm((p) => ({ ...p, b2cShortcode: e.target.value }));
+                      setNonSecretFormDirty(true);
+                    }}
+                    placeholder="1470353"
+                    className="w-full px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-slate-900"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-bold">MPESA_B2C_COMMAND_ID</span>
+                  <select
+                    value={nonSecretForm.b2cCommandId}
+                    onChange={(e) => {
+                      setNonSecretForm((p) => ({ ...p, b2cCommandId: e.target.value }));
+                      setNonSecretFormDirty(true);
+                    }}
+                    className="w-full px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-slate-900"
+                  >
+                    <option value="BusinessPayment">BusinessPayment</option>
+                    <option value="SalaryPayment">SalaryPayment</option>
+                    <option value="PromotionPayment">PromotionPayment</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-bold">MPESA_B2B_SHORTCODE</span>
+                  <input
+                    type="text"
+                    value={nonSecretForm.b2bShortcode}
+                    onChange={(e) => {
+                      setNonSecretForm((p) => ({ ...p, b2bShortcode: e.target.value }));
+                      setNonSecretFormDirty(true);
+                    }}
+                    placeholder="1470353"
+                    className="w-full px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-slate-900"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-bold">MPESA_B2B_COMMAND_ID</span>
+                  <select
+                    value={nonSecretForm.b2bCommandId}
+                    onChange={(e) => {
+                      setNonSecretForm((p) => ({ ...p, b2bCommandId: e.target.value }));
+                      setNonSecretFormDirty(true);
+                    }}
+                    className="w-full px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-slate-900"
+                  >
+                    <option value="BusinessPayBill">BusinessPayBill</option>
+                    <option value="BusinessBuyGoods">BusinessBuyGoods</option>
+                    <option value="B2CAccountTopUp">B2CAccountTopUp</option>
+                    <option value="MerchantToMerchantTransfer">MerchantToMerchantTransfer</option>
+                    <option value="BusinessTransferFromMMFToUtility">BusinessTransferFromMMFToUtility</option>
+                    <option value="BusinessToBusinessTransfer">BusinessToBusinessTransfer</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-bold">KCB_PAYBILL</span>
+                  <input
+                    type="text"
+                    value={nonSecretForm.kcbPaybill}
+                    onChange={(e) => {
+                      setNonSecretForm((p) => ({ ...p, kcbPaybill: e.target.value }));
+                      setNonSecretFormDirty(true);
+                    }}
+                    placeholder="522522"
+                    className="w-full px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-slate-900"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 font-bold">KCB_BUNI_ENV</span>
+                  <select
+                    value={nonSecretForm.kcbBuniEnv}
+                    onChange={(e) => {
+                      setNonSecretForm((p) => ({ ...p, kcbBuniEnv: e.target.value }));
+                      setNonSecretFormDirty(true);
+                    }}
+                    className="w-full px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-slate-900"
+                  >
+                    <option value="production">production</option>
+                    <option value="sandbox">sandbox</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1 sm:col-span-2">
+                  <span className="text-slate-600 font-bold">KCB_BUNI_BASE_URL</span>
+                  <input
+                    type="url"
+                    value={nonSecretForm.kcbBuniBaseUrl}
+                    onChange={(e) => {
+                      setNonSecretForm((p) => ({ ...p, kcbBuniBaseUrl: e.target.value }));
+                      setNonSecretFormDirty(true);
+                    }}
+                    placeholder="https://api.buni.kcbgroup.com"
+                    className="w-full px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 text-slate-900"
+                  />
+                </label>
+              </div>
+            </form>
+
+            {/* Raw vs Effective Non-Secret Warnings Summary */}
+            {envAudit.nonSecrets.some((item) => item.warning) && (
+              <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 space-y-1 font-mono text-[10px]">
+                <div className="font-bold text-amber-900">Raw Secret Values Currently Overridden / Flagged:</div>
+                {envAudit.nonSecrets
+                  .filter((item) => item.warning)
+                  .map((item) => (
+                    <div key={item.key} className="text-amber-900">
+                      • <strong>{item.key}</strong> (raw: <code>{item.rawValue}</code>) → {item.warning}
+                    </div>
+                  ))}
+              </div>
+            )}
+
+            {/* Hidden Sensitive Secrets (Status-Only) */}
+            <div className="space-y-2 pt-1 border-t border-slate-200">
+              <h5 className="font-bold text-slate-800 text-[11px] uppercase tracking-wider">
+                Hidden Sensitive Secrets (Edit in AI Studio → Settings → Secrets)
+              </h5>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 font-mono text-[10px]">
+                {envAudit.hiddenSecrets.map((sec) => (
+                  <div
+                    key={sec.key}
+                    className="p-2 rounded-lg border border-slate-200 bg-slate-50/70 flex items-start justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold text-slate-900 truncate">{sec.key}</div>
+                      <div className="text-[9px] text-slate-500 font-sans mt-0.5">{sec.note}</div>
+                    </div>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9px] font-bold shrink-0 ${
+                        sec.status === 'SET'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : sec.status === 'WARNING'
+                          ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                          : 'bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {sec.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* LIVE INCOMING WEBHOOK CALLBACKS FEED */}
       {(activeView === 'ALL' || activeView === 'WEBHOOKS') && (

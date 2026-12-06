@@ -750,7 +750,9 @@ function deriveSecurityCredential(
   initiatorPassword: string,
   certPemRaw: string
 ): string {
-  if (directCredential) return directCredential;
+  const looksLikeRsaBase64 =
+    directCredential.length >= 64 && /^[A-Za-z0-9+/=]+$/.test(directCredential);
+  if (looksLikeRsaBase64) return directCredential;
   if (!initiatorPassword || !certPemRaw) return '';
 
   try {
@@ -853,6 +855,8 @@ const ALLOWED_NON_SECRET_OVERRIDES = new Set([
   'KCB_BUNI_BASE_URL',
   'KCB_BUNI_ENV',
   'KCB_PAYBILL',
+  'KCB_COMPANY_CODE',
+  'KCB_MERCHANT_ID',
 ]);
 
 let runtimeMpesaCallbackBaseUrl = '';
@@ -1100,6 +1104,19 @@ function getDarajaConfig(options?: { forceProduction?: boolean }) {
       passkey.includes('*')
         ? 'MPESA_PASSKEY contains masked "*" characters — copy the full unmasked Lipa Na M-Pesa Passkey from developer.safaricom.co.ke.'
         : `MPESA_PASSKEY appears too short (${passkey.length} chars) — copy the full Lipa Na M-Pesa Online Passkey from Daraja.`
+    );
+  }
+  const directCredValid =
+    rawSecurityCredential.length >= 64 && /^[A-Za-z0-9+/=]+$/.test(rawSecurityCredential);
+  if (rawSecurityCredential && !directCredValid) {
+    warnings.push(
+      securityCredential
+        ? `MPESA_SECURITY_CREDENTIAL in Secrets is invalid (${rawSecurityCredential.length} chars); auto-derived RSA SecurityCredential from MPESA_INITIATOR_PASSWORD + MPESA_CERT_PEM instead.`
+        : `MPESA_SECURITY_CREDENTIAL in Secrets is invalid (${rawSecurityCredential.length} chars — must be a base64 RSA-encrypted credential from Safaricom ProductionCertificate.cer, or provide valid MPESA_INITIATOR_PASSWORD + MPESA_CERT_PEM).`
+    );
+  } else if (!securityCredential && (initiatorPassword || certPem)) {
+    warnings.push(
+      'Could not derive RSA SecurityCredential: ensure both MPESA_INITIATOR_PASSWORD and a valid X.509 PEM certificate in MPESA_CERT_PEM are set in Secrets.'
     );
   }
 
@@ -3444,8 +3461,11 @@ async function startServer() {
         ? `${publicBase}/api/mpesa/tx-status-timeout`
         : 'https://example.com/api/mpesa/tx-status-timeout';
 
+      const requestedPartyA = cleanEnvVar(req.body?.shortcode || req.body?.partyA);
       const primaryPartyA =
-        localMatch && (localMatch.type === 'STK_DEPOSIT' || localMatch.type === 'KCB_DEPOSIT')
+        /^\d{5,8}$/.test(requestedPartyA)
+          ? requestedPartyA
+          : localMatch && (localMatch.type === 'STK_DEPOSIT' || localMatch.type === 'KCB_DEPOSIT')
           ? cfg.shortcode
           : cfg.b2cShortcode || cfg.storeNumber || cfg.shortcode;
       const buildTsBody = (partyA: string) => ({
@@ -7384,17 +7404,26 @@ async function startServer() {
     return res.json(next);
   });
 
-  app.get('/api/mpesa/till-config', (_req, res) => {
+  app.get('/api/mpesa/till-config', (req, res) => {
     const cfg = getDarajaConfig();
+    const kcfg = getKcbConfig(req);
     return res.json({
       ok: true,
+      mpesaEnv: cfg.env,
       shortcode: cfg.shortcode,
       storeNumber: cfg.storeNumber,
       tillNumber: cfg.tillNumber,
       stkTransactionType: cfg.stkTransactionType,
       stkPartyB: cfg.stkPartyB,
       b2cShortcode: cfg.b2cShortcode,
+      b2cCommandId: cfg.b2cCommandId,
       b2bShortcode: cfg.b2bShortcode,
+      b2bCommandId: cfg.b2bCommandId,
+      kcbBuniEnv: kcfg.env,
+      kcbBuniBaseUrl: kcfg.buniBaseUrl,
+      kcbPaybill: kcfg.kcbPaybill,
+      kcbCompanyCode: kcfg.companyCode,
+      kcbMerchantId: kcfg.merchantId,
     });
   });
 
@@ -7402,17 +7431,30 @@ async function startServer() {
     const body = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as Record<string, unknown>;
     const nextTxType =
       body.transactionType === 'CustomerPayBillOnline' ? 'CustomerPayBillOnline' : 'CustomerBuyGoodsOnline';
+    const nextMpesaEnv =
+      body.mpesaEnv === 'sandbox' ? 'sandbox' : body.mpesaEnv === 'production' ? 'production' : '';
     const nextStore = cleanEnvVar(String(body.storeNumber ?? body.shortcode ?? ''));
     const nextTill = cleanEnvVar(String(body.tillNumber ?? ''));
+    const nextB2cShortcode = cleanEnvVar(String(body.b2cShortcode ?? ''));
     const nextB2bShortcode = cleanEnvVar(String(body.b2bShortcode ?? ''));
     const nextB2bCommandId = cleanEnvVar(String(body.b2bCommandId ?? ''));
     const nextB2cCommandId = cleanEnvVar(String(body.b2cCommandId ?? ''));
+    const nextKcbPaybill = cleanEnvVar(String(body.kcbPaybill ?? ''));
+    const nextKcbBuniEnv =
+      body.kcbBuniEnv === 'sandbox' ? 'sandbox' : body.kcbBuniEnv === 'production' ? 'production' : '';
+    const rawKcbBase = cleanEnvVar(String(body.kcbBuniBaseUrl ?? ''));
+    const nextKcbBaseUrl = rawKcbBase ? normalizeCallbackBaseUrlInput(rawKcbBase) : '';
+    const nextKcbCompanyCode = cleanEnvVar(String(body.kcbCompanyCode ?? ''));
+    const nextKcbMerchantId = cleanEnvVar(String(body.kcbMerchantId ?? ''));
 
     if (nextStore && !/^\d{5,8}$/.test(nextStore)) {
       return res.status(400).json({ ok: false, error: 'Store / Shortcode must be 5–8 digits (e.g. 1470353).' });
     }
     if (nextTill && !/^\d{5,8}$/.test(nextTill)) {
       return res.status(400).json({ ok: false, error: 'Buy Goods Till Number must be 5–8 digits (e.g. 1953263).' });
+    }
+    if (nextB2cShortcode && !/^\d{5,8}$/.test(nextB2cShortcode)) {
+      return res.status(400).json({ ok: false, error: 'B2C Shortcode must be 5–8 digits (e.g. 1470353).' });
     }
     if (nextB2bShortcode && !/^\d{5,8}$/.test(nextB2bShortcode)) {
       return res.status(400).json({ ok: false, error: 'B2B Shortcode must be 5–8 digits (e.g. 1470353).' });
@@ -7423,8 +7465,17 @@ async function startServer() {
     if (nextB2cCommandId && !VALID_B2C_COMMANDS.has(nextB2cCommandId)) {
       return res.status(400).json({ ok: false, error: 'Invalid Daraja B2C CommandID.' });
     }
+    if (nextKcbPaybill && !/^\d{5,8}$/.test(nextKcbPaybill)) {
+      return res.status(400).json({ ok: false, error: 'KCB Paybill must be 5–8 digits (official KCB Paybill is 522522).' });
+    }
+    if (rawKcbBase && !nextKcbBaseUrl) {
+      return res.status(400).json({ ok: false, error: 'KCB Buni Base URL must be a valid https:// host (e.g. https://api.buni.kcbgroup.com).' });
+    }
 
     const updates: Record<string, string | null> = {};
+    if (nextMpesaEnv) {
+      updates.MPESA_ENV = nextMpesaEnv;
+    }
     if (body.transactionType) {
       updates.MPESA_TRANSACTION_TYPE = nextTxType;
     }
@@ -7435,6 +7486,9 @@ async function startServer() {
     if (nextTill) {
       updates.MPESA_TILL_NUMBER = nextTill;
     }
+    if (nextB2cShortcode) {
+      updates.MPESA_B2C_SHORTCODE = nextB2cShortcode;
+    }
     if (nextB2bShortcode) {
       updates.MPESA_B2B_SHORTCODE = nextB2bShortcode;
     }
@@ -7444,30 +7498,441 @@ async function startServer() {
     if (nextB2cCommandId) {
       updates.MPESA_B2C_COMMAND_ID = nextB2cCommandId;
     }
+    if (nextKcbPaybill) {
+      updates.KCB_PAYBILL = nextKcbPaybill;
+    }
+    if (nextKcbBuniEnv) {
+      updates.KCB_BUNI_ENV = nextKcbBuniEnv;
+    }
+    if (nextKcbBaseUrl) {
+      updates.KCB_BUNI_BASE_URL = nextKcbBaseUrl;
+    }
+    if (nextKcbCompanyCode) {
+      updates.KCB_COMPANY_CODE = nextKcbCompanyCode.slice(0, 32);
+    }
+    if (nextKcbMerchantId) {
+      updates.KCB_MERCHANT_ID = nextKcbMerchantId.slice(0, 32);
+    }
+
     saveRuntimeNonSecretOverrides(updates);
     const cfg = getDarajaConfig();
+    const kcfg = getKcbConfig(req);
     recordCashierDiagnostic({
       channel: 'MPESA_STK',
       method: 'POST',
       endpoint: '/api/mpesa/till-config',
       httpStatus: 200,
       outcome: 'OK',
-      summary: `Updated Daraja STK mode -> ${cfg.stkTransactionType} (Store #${cfg.storeNumber}, PartyB #${cfg.stkPartyB})`,
+      summary: `Updated non-secret cashier config -> ${cfg.stkTransactionType} (Store #${cfg.storeNumber}, Till #${cfg.tillNumber}, B2C #${cfg.b2cShortcode}, B2B #${cfg.b2bShortcode})`,
       responsePayload: {
+        mpesaEnv: cfg.env,
         shortcode: cfg.shortcode,
         storeNumber: cfg.storeNumber,
         tillNumber: cfg.tillNumber,
         stkTransactionType: cfg.stkTransactionType,
         stkPartyB: cfg.stkPartyB,
+        b2cShortcode: cfg.b2cShortcode,
+        b2cCommandId: cfg.b2cCommandId,
+        b2bShortcode: cfg.b2bShortcode,
+        b2bCommandId: cfg.b2bCommandId,
+        kcbPaybill: kcfg.kcbPaybill,
+        kcbBuniBaseUrl: kcfg.buniBaseUrl,
       },
     });
     return res.json({
       ok: true,
+      mpesaEnv: cfg.env,
       shortcode: cfg.shortcode,
       storeNumber: cfg.storeNumber,
       tillNumber: cfg.tillNumber,
       stkTransactionType: cfg.stkTransactionType,
       stkPartyB: cfg.stkPartyB,
+      b2cShortcode: cfg.b2cShortcode,
+      b2cCommandId: cfg.b2cCommandId,
+      b2bShortcode: cfg.b2bShortcode,
+      b2bCommandId: cfg.b2bCommandId,
+      kcbBuniEnv: kcfg.env,
+      kcbBuniBaseUrl: kcfg.buniBaseUrl,
+      kcbPaybill: kcfg.kcbPaybill,
+      kcbCompanyCode: kcfg.companyCode,
+      kcbMerchantId: kcfg.merchantId,
+    });
+  });
+
+  app.get('/api/cashier/env-audit', (req, res) => {
+    const cfg = getDarajaConfig();
+    const kcfg = getKcbConfig(req);
+    const publicBase = resolvePublicBaseUrl(req, cfg.appUrl, cfg.callbackBaseUrl);
+
+    const rawSecretCheck = (envKey: string, minLen = 1) => {
+      const val = cleanEnvVar(process.env[envKey]);
+      const configured = Boolean(val);
+      const hasMask = val.includes('*');
+      const tooShort = configured && val.length < minLen;
+      return {
+        configured,
+        hasMask,
+        tooShort,
+        length: val.length,
+      };
+    };
+
+    const mpesaKey = rawSecretCheck('MPESA_CONSUMER_KEY', 16);
+    const mpesaSec = rawSecretCheck('MPESA_CONSUMER_SECRET', 12);
+    const mpesaPass = rawSecretCheck('MPESA_PASSKEY', 16);
+    const mpesaInit = rawSecretCheck('MPESA_INITIATOR_NAME', 2);
+    const mpesaInitPwd = rawSecretCheck('MPESA_INITIATOR_PASSWORD', 4);
+    const mpesaSecCred = rawSecretCheck('MPESA_SECURITY_CREDENTIAL', 40);
+    const mpesaCert = rawSecretCheck('MPESA_CERT_PEM', 40);
+    const kcbKey = rawSecretCheck('KCB_CONSUMER_KEY', 12);
+    const kcbSec = rawSecretCheck('KCB_CONSUMER_SECRET', 12);
+    const kcbWebhook = rawSecretCheck('KCB_WEBHOOK_SECRET', 8);
+    const kcbDebit = rawSecretCheck('KCB_DEBIT_ACCOUNT', 6);
+    const kcbIbank = rawSecretCheck('KCB_IBANK_ACCOUNT', 6);
+    const kcbOrig = rawSecretCheck('KCB_ORIGINATOR_ID', 2);
+    const derivAppId = rawSecretCheck('DERIV_APP_ID', 2);
+    const dbUrl = rawSecretCheck('DATABASE_URL', 10);
+    const sqlHost = rawSecretCheck('SQL_HOST', 1);
+    const sqlDbName = rawSecretCheck('SQL_DB_NAME', 1);
+    const sqlConfigured = dbUrl.configured || (sqlHost.configured && sqlDbName.configured);
+    const geminiKey = rawSecretCheck('GEMINI_API_KEY', 10);
+
+    const nonSecrets = [
+      {
+        key: 'MPESA_ENV',
+        group: 'M-PESA',
+        effectiveValue: cfg.env,
+        rawValue: cleanEnvVar(process.env.MPESA_ENV) || '(default: production)',
+        editableKey: 'mpesaEnv',
+        warning: null,
+      },
+      {
+        key: 'MPESA_SHORTCODE',
+        group: 'M-PESA',
+        effectiveValue: cfg.shortcode,
+        rawValue: cleanEnvVar(process.env.MPESA_SHORTCODE) || '(unset)',
+        editableKey: 'storeNumber',
+        warning:
+          cleanEnvVar(process.env.MPESA_SHORTCODE) && !/^\d{5,8}$/.test(cleanEnvVar(process.env.MPESA_SHORTCODE))
+            ? `Raw secret value is not a 5–8 digit shortcode; auto-resolved to ${cfg.shortcode}`
+            : null,
+      },
+      {
+        key: 'MPESA_STORE_NUMBER',
+        group: 'M-PESA',
+        effectiveValue: cfg.storeNumber,
+        rawValue: cleanEnvVar(process.env.MPESA_STORE_NUMBER) || '(default/store)',
+        editableKey: 'storeNumber',
+        warning: null,
+      },
+      {
+        key: 'MPESA_TILL_NUMBER',
+        group: 'M-PESA',
+        effectiveValue: cfg.tillNumber,
+        rawValue: cleanEnvVar(process.env.MPESA_TILL_NUMBER) || '(default/till)',
+        editableKey: 'tillNumber',
+        warning: null,
+      },
+      {
+        key: 'MPESA_TRANSACTION_TYPE',
+        group: 'M-PESA',
+        effectiveValue: cfg.stkTransactionType,
+        rawValue: cleanEnvVar(process.env.MPESA_TRANSACTION_TYPE) || '(default)',
+        editableKey: 'transactionType',
+        warning: null,
+      },
+      {
+        key: 'MPESA_B2C_SHORTCODE',
+        group: 'M-PESA',
+        effectiveValue: cfg.b2cShortcode,
+        rawValue: cleanEnvVar(process.env.MPESA_B2C_SHORTCODE) || '(unset)',
+        editableKey: 'b2cShortcode',
+        warning:
+          cfg.b2cShortcode === cfg.tillNumber && cfg.storeNumber !== cfg.tillNumber
+            ? `Matches Buy Goods Till #${cfg.tillNumber}; store #${cfg.storeNumber} is used on fallback`
+            : null,
+      },
+      {
+        key: 'MPESA_B2C_COMMAND_ID',
+        group: 'M-PESA',
+        effectiveValue: cfg.b2cCommandId,
+        rawValue: cleanEnvVar(process.env.MPESA_B2C_COMMAND_ID) || '(default)',
+        editableKey: 'b2cCommandId',
+        warning:
+          cleanEnvVar(process.env.MPESA_B2C_COMMAND_ID) && !VALID_B2C_COMMANDS.has(cleanEnvVar(process.env.MPESA_B2C_COMMAND_ID))
+            ? `Invalid CommandID in Secrets; using "${cfg.b2cCommandId}"`
+            : null,
+      },
+      {
+        key: 'MPESA_B2B_SHORTCODE',
+        group: 'M-PESA',
+        effectiveValue: cfg.b2bShortcode,
+        rawValue: cleanEnvVar(process.env.MPESA_B2B_SHORTCODE) || '(unset)',
+        editableKey: 'b2bShortcode',
+        warning:
+          cleanEnvVar(process.env.MPESA_B2B_SHORTCODE) && !/^\d{5,8}$/.test(cleanEnvVar(process.env.MPESA_B2B_SHORTCODE))
+            ? `Not a 5–8 digit shortcode; using "${cfg.b2bShortcode}"`
+            : null,
+      },
+      {
+        key: 'MPESA_B2B_COMMAND_ID',
+        group: 'M-PESA',
+        effectiveValue: cfg.b2bCommandId,
+        rawValue: cleanEnvVar(process.env.MPESA_B2B_COMMAND_ID) || '(default)',
+        editableKey: 'b2bCommandId',
+        warning:
+          cleanEnvVar(process.env.MPESA_B2B_COMMAND_ID) && !VALID_B2B_COMMANDS.has(cleanEnvVar(process.env.MPESA_B2B_COMMAND_ID))
+            ? `Invalid CommandID in Secrets; using "${cfg.b2bCommandId}"`
+            : null,
+      },
+      {
+        key: 'MPESA_CALLBACK_BASE_URL',
+        group: 'WEBHOOK',
+        effectiveValue: publicBase || '(unresolved)',
+        rawValue: cleanEnvVar(process.env.MPESA_CALLBACK_BASE_URL) || '(fallback to APP_URL)',
+        editableKey: 'callbackBaseUrl',
+        warning: isPreviewAuthGatedUrl(publicBase)
+          ? 'Auth-gated preview URL (HTTP 302). Deploy to Cloud Run or set a public https:// domain.'
+          : null,
+      },
+      {
+        key: 'KCB_BUNI_ENV',
+        group: 'KCB',
+        effectiveValue: kcfg.env,
+        rawValue: cleanEnvVar(process.env.KCB_BUNI_ENV) || '(default: production)',
+        editableKey: 'kcbBuniEnv',
+        warning: null,
+      },
+      {
+        key: 'KCB_BUNI_BASE_URL',
+        group: 'KCB',
+        effectiveValue: kcfg.buniBaseUrl,
+        rawValue: cleanEnvVar(process.env.KCB_BUNI_BASE_URL) || '(default)',
+        editableKey: 'kcbBuniBaseUrl',
+        warning: kcfg.apiWarning,
+      },
+      {
+        key: 'KCB_PAYBILL',
+        group: 'KCB',
+        effectiveValue: kcfg.kcbPaybill,
+        rawValue: cleanEnvVar(process.env.KCB_PAYBILL) || '(default: 522522)',
+        editableKey: 'kcbPaybill',
+        warning: kcfg.kcbPaybill !== '522522' ? 'Official KCB Bank Kenya M-Pesa Paybill is 522522' : null,
+      },
+      {
+        key: 'KCB_COMPANY_CODE',
+        group: 'KCB',
+        effectiveValue: kcfg.companyCode,
+        rawValue: cleanEnvVar(process.env.KCB_COMPANY_CODE) || '(default)',
+        editableKey: 'kcbCompanyCode',
+        warning: null,
+      },
+      {
+        key: 'KCB_MERCHANT_ID',
+        group: 'KCB',
+        effectiveValue: kcfg.merchantId,
+        rawValue: cleanEnvVar(process.env.KCB_MERCHANT_ID) || '(default)',
+        editableKey: 'kcbMerchantId',
+        warning: null,
+      },
+    ];
+
+    const latestInitiatorCallback = incomingWebhookCallbacks.find((w) => {
+      if (
+        w.kind !== 'MPESA_TX_STATUS_RESULT' &&
+        w.kind !== 'MPESA_B2C_RESULT' &&
+        w.kind !== 'MPESA_B2B_RESULT'
+      ) {
+        return false;
+      }
+      const ref = String(w.reference || '');
+      const desc = String(w.resultDesc || '');
+      const orig = String(w.originatorConversationId || '');
+      if (
+        ref.startsWith('PING') ||
+        orig.includes('MPESA-CB-VERIFY-') ||
+        /self-test loopback/i.test(desc)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    const initiatorRejected2001 =
+      Boolean(latestInitiatorCallback) &&
+      String(latestInitiatorCallback?.resultCode ?? '') === '2001';
+    const initiatorVerifiedByCallback =
+      Boolean(latestInitiatorCallback) &&
+      latestInitiatorCallback?.resultCode !== undefined &&
+      String(latestInitiatorCallback?.resultCode ?? '') !== '2001';
+
+    const hiddenSecrets = [
+      {
+        key: 'MPESA_CONSUMER_KEY',
+        group: 'M-PESA',
+        configured: mpesaKey.configured,
+        status: !mpesaKey.configured ? 'MISSING' : mpesaKey.hasMask || mpesaKey.tooShort ? 'WARNING' : 'SET',
+        note: !mpesaKey.configured
+          ? 'Not set in AI Studio Secrets'
+          : mpesaKey.hasMask
+          ? 'Contains masked "*" characters'
+          : `Hidden in Secrets (${mpesaKey.length} chars · Production OAuth OK)`,
+      },
+      {
+        key: 'MPESA_CONSUMER_SECRET',
+        group: 'M-PESA',
+        configured: mpesaSec.configured,
+        status: !mpesaSec.configured ? 'MISSING' : mpesaSec.hasMask || mpesaSec.tooShort ? 'WARNING' : 'SET',
+        note: !mpesaSec.configured
+          ? 'Not set in AI Studio Secrets'
+          : mpesaSec.hasMask
+          ? 'Contains masked "*" characters'
+          : `Hidden in Secrets (${mpesaSec.length} chars)`,
+      },
+      {
+        key: 'MPESA_PASSKEY',
+        group: 'M-PESA',
+        configured: mpesaPass.configured,
+        status: !mpesaPass.configured ? 'MISSING' : mpesaPass.hasMask || mpesaPass.tooShort ? 'WARNING' : 'SET',
+        note: !mpesaPass.configured
+          ? 'Required for STK Push'
+          : mpesaPass.hasMask
+          ? 'Contains masked "*" characters'
+          : `Hidden in Secrets (${mpesaPass.length} chars)`,
+      },
+      {
+        key: 'MPESA_INITIATOR_NAME',
+        group: 'M-PESA',
+        configured: mpesaInit.configured,
+        status: !mpesaInit.configured
+          ? 'MISSING'
+          : mpesaInit.hasMask || initiatorRejected2001
+          ? 'WARNING'
+          : 'SET',
+        note: !mpesaInit.configured
+          ? 'Required for B2C / B2B'
+          : initiatorRejected2001
+          ? `Hidden in Secrets (${mpesaInit.length} chars) — Safaricom returned ResultCode 2001 ("The initiator information is invalid.") for Store #${cfg.storeNumber}`
+          : initiatorVerifiedByCallback
+          ? `Hidden in Secrets (${mpesaInit.length} chars · verified by Daraja callback)`
+          : `Hidden in Secrets (${mpesaInit.length} chars — must match Org Portal API Operator username)`,
+      },
+      {
+        key: 'MPESA_SECURITY_CREDENTIAL',
+        group: 'M-PESA',
+        configured: Boolean(cfg.securityCredential),
+        status: cfg.securityCredential
+          ? (mpesaSecCred.configured && mpesaSecCred.length < 64) || initiatorRejected2001
+            ? 'WARNING'
+            : 'SET'
+          : mpesaSecCred.configured
+          ? 'WARNING'
+          : 'MISSING',
+        note: cfg.securityCredential
+          ? mpesaSecCred.configured && mpesaSecCred.length >= 64
+            ? initiatorRejected2001
+              ? `Hidden in Secrets (${mpesaSecCred.length} chars · RSA Base64, but Safaricom returned ResultCode 2001: verify ProductionCertificate.cer & API Operator password)`
+              : `Hidden in Secrets (${mpesaSecCred.length} chars · RSA Base64 OK)`
+            : `Raw value (${mpesaSecCred.length} chars) invalid; RSA credential auto-derived from MPESA_INITIATOR_PASSWORD + MPESA_CERT_PEM`
+          : mpesaSecCred.configured
+          ? `Invalid value in Secrets (${mpesaSecCred.length} chars — needs 64+ char RSA Base64 encrypted with Safaricom .cer, or valid MPESA_INITIATOR_PASSWORD + MPESA_CERT_PEM)`
+          : 'Required for B2C / B2B (or provide MPESA_INITIATOR_PASSWORD + MPESA_CERT_PEM)',
+      },
+      {
+        key: 'MPESA_INITIATOR_PASSWORD',
+        group: 'M-PESA',
+        configured: mpesaInitPwd.configured,
+        status: mpesaInitPwd.configured ? 'SET' : cfg.securityCredential ? 'SET' : 'MISSING',
+        note: mpesaInitPwd.configured
+          ? `Hidden in Secrets (${mpesaInitPwd.length} chars)`
+          : 'Optional when MPESA_SECURITY_CREDENTIAL is valid',
+      },
+      {
+        key: 'MPESA_CERT_PEM',
+        group: 'M-PESA',
+        configured: mpesaCert.configured,
+        status: !mpesaCert.configured
+          ? cfg.securityCredential
+            ? 'SET'
+            : 'MISSING'
+          : mpesaCert.tooShort
+          ? 'WARNING'
+          : 'SET',
+        note: mpesaCert.configured
+          ? mpesaCert.tooShort
+            ? `Invalid PEM in Secrets (${mpesaCert.length} chars — too short for X.509 certificate)`
+            : `Hidden in Secrets (${mpesaCert.length} chars)`
+          : 'Optional when MPESA_SECURITY_CREDENTIAL is valid',
+      },
+      {
+        key: 'KCB_CONSUMER_KEY',
+        group: 'KCB',
+        configured: kcbKey.configured,
+        status: !kcbKey.configured ? 'MISSING' : kcbKey.hasMask ? 'WARNING' : 'SET',
+        note: kcbKey.configured ? `Hidden in Secrets (${kcbKey.length} chars)` : 'Not set in AI Studio Secrets',
+      },
+      {
+        key: 'KCB_CONSUMER_SECRET',
+        group: 'KCB',
+        configured: kcbSec.configured,
+        status: !kcbSec.configured ? 'MISSING' : kcbSec.hasMask ? 'WARNING' : 'SET',
+        note: kcbSec.configured ? `Hidden in Secrets (${kcbSec.length} chars)` : 'Not set in AI Studio Secrets',
+      },
+      {
+        key: 'KCB_DEBIT_ACCOUNT',
+        group: 'KCB',
+        configured: kcbDebit.configured,
+        status: kcbDebit.configured ? 'SET' : 'MISSING',
+        note: kcfg.debitAccountMasked ? `Masked: ${kcfg.debitAccountMasked}` : 'Not set in AI Studio Secrets',
+      },
+      {
+        key: 'KCB_IBANK_ACCOUNT',
+        group: 'KCB',
+        configured: kcbIbank.configured,
+        status: kcbIbank.configured ? 'SET' : kcbDebit.configured ? 'SET' : 'MISSING',
+        note: kcfg.ibankAccountMasked ? `Masked: ${kcfg.ibankAccountMasked}` : 'Defaults to KCB_DEBIT_ACCOUNT',
+      },
+      {
+        key: 'KCB_ORIGINATOR_ID',
+        group: 'KCB',
+        configured: kcbOrig.configured,
+        status: kcbOrig.configured ? 'SET' : 'MISSING',
+        note: kcbOrig.configured ? 'Hidden in Secrets' : 'Optional (defaults to KCB_COMPANY_CODE)',
+      },
+      {
+        key: 'KCB_WEBHOOK_SECRET',
+        group: 'KCB',
+        configured: kcbWebhook.configured,
+        status: kcbWebhook.configured ? 'SET' : 'MISSING',
+        note: kcbWebhook.configured ? `Hidden in Secrets (${kcbWebhook.length} chars)` : 'Not set in Secrets',
+      },
+      {
+        key: 'DERIV_APP_ID',
+        group: 'PLATFORM',
+        configured: derivAppId.configured,
+        status: derivAppId.configured ? 'SET' : 'MISSING',
+        note: derivAppId.configured ? 'Configured in Secrets' : 'Optional Deriv App ID',
+      },
+      {
+        key: 'CLOUD_SQL (SQL_HOST / DATABASE_URL)',
+        group: 'PLATFORM',
+        configured: sqlConfigured,
+        status: sqlConfigured ? 'SET' : 'MISSING',
+        note: sqlConfigured ? 'Managed Cloud SQL PostgreSQL connection configured' : 'Not set',
+      },
+      {
+        key: 'GEMINI_API_KEY',
+        group: 'PLATFORM',
+        configured: geminiKey.configured,
+        status: geminiKey.configured ? 'SET' : 'MISSING',
+        note: geminiKey.configured ? 'Hidden in Secrets' : 'Optional',
+      },
+    ];
+
+    return res.json({
+      ok: true,
+      hasRuntimeOverrides: Object.keys(runtimeNonSecretOverrides).length > 0 || Boolean(runtimeMpesaCallbackBaseUrl),
+      nonSecrets,
+      hiddenSecrets,
     });
   });
 
