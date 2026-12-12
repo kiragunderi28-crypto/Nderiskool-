@@ -13,6 +13,7 @@ import {
   db,
   googleAuthProvider,
   handleFirestoreError,
+  isFirestoreOfflineOrUnavailableError,
   testFirestoreConnection,
 } from '../lib/firebase';
 
@@ -59,13 +60,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!firebaseUser.emailVerified || !firebaseUser.email) {
       return;
     }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
 
     const userPath = `users/${firebaseUser.uid}`;
     const userRef = doc(db, 'users', firebaseUser.uid);
     const sanitizedEmail = firebaseUser.email.trim().slice(0, 320);
     const sanitizedDisplayName = (firebaseUser.displayName || '').trim().slice(0, 120);
 
-    try {
+    const writeProfile = async () => {
       const existingSnap = await getDoc(userRef);
       if (!existingSnap.exists()) {
         await setDoc(userRef, {
@@ -82,7 +86,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           updatedAt: serverTimestamp(),
         });
       }
+    };
+
+    try {
+      await writeProfile();
     } catch (error) {
+      if (isFirestoreOfflineOrUnavailableError(error)) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        try {
+          await writeProfile();
+          return;
+        } catch (retryError) {
+          if (isFirestoreOfflineOrUnavailableError(retryError)) {
+            return;
+          }
+          handleFirestoreError(retryError, OperationType.WRITE, userPath);
+        }
+      }
       handleFirestoreError(error, OperationType.WRITE, userPath);
     }
   }, []);

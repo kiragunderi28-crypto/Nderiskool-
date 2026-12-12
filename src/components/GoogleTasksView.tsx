@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -105,6 +106,7 @@ function toRfc3339Due(dateStr: string): string | undefined {
 export const GoogleTasksView: React.FC = () => {
   const {
     user,
+    loading: authLoading,
     googleAccessToken,
     needsAuth,
     authError,
@@ -221,7 +223,7 @@ export const GoogleTasksView: React.FC = () => {
 
   // Real-time Firestore listener for user-owned trading desk notes
   useEffect(() => {
-    if (!user) {
+    if (authLoading || !user) {
       setTaskMetaByGoogleId({});
       return;
     }
@@ -229,7 +231,8 @@ export const GoogleTasksView: React.FC = () => {
     const notesPath = `users/${user.uid}/taskNotes`;
     const q = query(
       collection(db, 'users', user.uid, 'taskNotes'),
-      where('ownerId', '==', user.uid)
+      where('ownerId', '==', user.uid),
+      limit(100)
     );
 
     const unsubscribe = onSnapshot(
@@ -260,7 +263,7 @@ export const GoogleTasksView: React.FC = () => {
     );
 
     return () => unsubscribe();
-  }, [user]);
+  }, [authLoading, user]);
 
   const upsertDeskNote = useCallback(
     async (params: {
